@@ -675,7 +675,7 @@ return bars.map((b, i) => {
   async function seed() {
     if (await S.kv("seeded")) return;
     const add = async (file, name) => { try { const r = await fetch(file); if (r.ok) await S.save("strategy", S.uid(), { name, code: await r.text() }); } catch (e) { /* offline first run */ } };
-    await add("strategies/super-cpr.js", "Super CPR");
+    await add("super-cpr.js", "Super CPR");
     await S.save("strategy", S.uid(), { name: "EMA crossover (example)", code: TEMPLATE });
     await S.save("preset", S.uid(), { name: "Super CPR live", fields: { "m-capital": "1000", "m-cur": "$", "m-feeIn": "0.016", "m-feeOut": "0.04", "m-gst": "", "m-slip": "0", "m-sizeMode": "riskAmt", "m-sizeVal": "6.5", "m-slMode": "strategy", "m-slVal": "", "m-tpMode": "none", "m-tpVal": "", "m-dir": "both", "m-maxOpen": "", "m-maxBars": "", "m-qtyRound": "nearest", "m-qtyStep": "", "m-minQty": "", "m-tick": "" }, trail: [{ type: "be", at: 1, atUnit: "R", offset: 0.1, offsetUnit: "R" }, { type: "step", every: 1, unit: "R", start: 2 }, { type: "step", every: 10, unit: "money", start: 2 }], parts: [] });
     await S.kv("seeded", true);

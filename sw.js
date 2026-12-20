@@ -1,6 +1,6 @@
 /* Offline support: the app's own files are cached; data lives in IndexedDB. */
-const CACHE = "bb-v1";
-const FILES = ["./", "index.html", "manifest.webmanifest", "js/app.js", "js/engine.js", "js/data.js", "js/store.js", "js/vendor/fflate.min.js", "js/vendor/supabase.js", "strategies/super-cpr.js", "icons/icon-192.png", "icons/icon-512.png"];
+const CACHE = "bb-v2";
+const FILES = ["./", "index.html", "manifest.webmanifest", "app.js", "engine.js", "data.js", "store.js", "fflate.min.js", "supabase.js", "super-cpr.js", "icon-192.png", "icon-512.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", e => {
