@@ -1,0 +1,15 @@
+{
+  "name": "Backtest Bench",
+  "short_name": "Backtest",
+  "description": "Backtest your trading strategies on any asset with full trade management.",
+  "start_url": "./#backtest",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0C1217",
+  "theme_color": "#1F5FBF",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

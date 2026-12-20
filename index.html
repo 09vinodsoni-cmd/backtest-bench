@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Backtest Bench</title>
+<meta name="claude:search" content="A trading strategy backtester. Store candle data for any asset and your strategies once, then pick both, set position size, stop loss, take profit, trailing stops and partial booking, and see equity, drawdown, monthly returns and every trade.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F5FBF">
+<meta name="description" content="Backtest your trading strategies on any asset with full trade management.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;700&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: app bar with tabs; Backtest = settings rail (left) + results canvas (right); other tabs are single column. */
+:root{
+  --bg:#EEF1F4; --surface:#FFFFFF; --sunk:#F5F7F9; --ink:#14202B; --muted:#5A6977; --line:#D8DFE6;
+  --accent:#1F5FBF; --accent-ink:#FFFFFF; --gain:#13804B; --loss:#C23B2B; --bh:#93A0AD; --warn:#9A6400;
+  --f-display:"Outfit","Segoe UI",system-ui,sans-serif; --f-body:"Instrument Sans","Segoe UI",system-ui,sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace; --r:8px;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#0C1217;--surface:#131B22;--sunk:#0F161C;--ink:#E3E9EF;--muted:#8D9BA8;--line:#24303A;--accent:#6FA3F3;--accent-ink:#0C1217;--gain:#3FBF7F;--loss:#F06B5B;--bh:#5F6E7B;--warn:#E3B04B;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0C1217;--surface:#131B22;--sunk:#0F161C;--ink:#E3E9EF;--muted:#8D9BA8;--line:#24303A;--accent:#6FA3F3;--accent-ink:#0C1217;--gain:#3FBF7F;--loss:#F06B5B;--bh:#5F6E7B;--warn:#E3B04B;color-scheme:dark}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 var(--f-body);padding-inline:16px;padding-block:0 48px;overflow-x:clip}
+.wrap{max-width:1480px;margin:0 auto}
+h1,h2,h3{font-family:var(--f-display);margin:0;letter-spacing:-.01em;text-wrap:balance}
+input,select,textarea,button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+.mono{font-family:var(--f-mono)}
+.muted{color:var(--muted)}
+.pos{color:var(--gain)}.neg{color:var(--loss)}.warn{color:var(--warn)}
+.scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<style>
+.bar{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--bg);display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap;padding-block:14px 10px;border-bottom:1px solid var(--line);margin-bottom:16px}
+.brand{font-size:22px;font-weight:700}.brand span{color:var(--accent)}
+.tabs{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
+.tabs button{border:0;background:transparent;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:500;color:var(--muted);white-space:nowrap;min-height:40px}
+.tabs button[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:inset 0 -2px 0 var(--accent)}
+@media (max-width:700px){.bar{position:static;padding-block:10px 8px}.brand{font-size:19px}}
+.syncpill{margin-left:auto;font-size:12.5px;border:1px solid var(--line);border-radius:99px;padding:4px 10px;background:var(--surface);cursor:pointer;color:var(--muted);max-width:280px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.syncpill i{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bh);margin-right:6px;vertical-align:1px}
+.syncpill[data-state="ready"] i{background:var(--gain)}.syncpill[data-state="syncing"] i{background:var(--accent)}.syncpill[data-state="error"] i{background:var(--loss)}.syncpill[data-state="signedout"] i,.syncpill[data-state="offline"] i{background:var(--warn)}
+</style>
+<header class="bar">
+  <h1 class="brand">Backtest<span>/</span>Bench</h1>
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button role="tab" id="tab-backtest" aria-selected="true" data-view="backtest">Backtest</button>
+    <button role="tab" id="tab-data" aria-selected="false" data-view="data">Data</button>
+    <button role="tab" id="tab-strategies" aria-selected="false" data-view="strategies">Strategies</button>
+    <button role="tab" id="tab-settings" aria-selected="false" data-view="settings">Sync &amp; backup</button>
+  </nav>
+  <button class="syncpill" id="syncPill" type="button" data-state="off"><i></i><span id="syncText">This device only</span></button>
+</header>
+
+<style>
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:16px;display:flex;flex-direction:column;gap:12px}
+.panel h2{font-size:17px;font-weight:600}
+.lbl{font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.fields .wide{grid-column:1/-1}
+.field{display:flex;flex-direction:column;gap:4px}
+input[type=number],input[type=text],input[type=email],input[type=password],input[type=date],input[type=url],select,textarea{background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:8px 10px;width:100%;font-size:16px;min-height:40px}
+@media (min-width:700px){input[type=number],input[type=text],input[type=email],input[type=password],input[type=date],input[type=url],select,textarea{font-size:14px;min-height:36px}}
+input[type=number]{font-family:var(--f-mono)}
+textarea{font-family:var(--f-mono);font-size:13px;line-height:1.55;resize:vertical}
+.btn{background:var(--sunk);border:1px solid var(--line);border-radius:6px;padding:8px 12px;cursor:pointer;font-weight:500;min-height:40px}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.btn.small{padding:4px 10px;font-size:13px;min-height:32px}
+.btn.danger{color:var(--loss)}
+.btn:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.note{color:var(--muted);font-size:12.5px;margin:0}
+.err{color:var(--loss);font-size:13px;margin:0;white-space:pre-wrap}
+details.sec{border-top:1px solid var(--line);padding-top:10px}
+details.sec>summary{cursor:pointer;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:8px;list-style:none;min-height:32px}
+details.sec>summary::-webkit-details-marker{display:none}
+details.sec>summary::after{content:"＋";color:var(--muted)}
+details.sec[open]>summary::after{content:"－"}
+details.sec>summary .sum{font-weight:400;color:var(--muted);font-size:12.5px;text-align:right;flex:1}
+details.sec>.body{display:flex;flex-direction:column;gap:10px;padding-top:8px}
+.rule{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:var(--sunk);border-radius:6px;padding:8px}
+.rule input{width:76px}.rule select{width:auto}
+.rule b{font-weight:600}
+.rule .x{margin-left:auto;border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:16px;min-width:32px;min-height:32px}
+.rule .x:hover{color:var(--loss)}
+</style>
+
+<!-- ================= BACKTEST ================= -->
+<style>
+.grid{display:grid;grid-template-columns:minmax(0,390px) minmax(0,1fr);gap:20px;align-items:start}
+@media (max-width:980px){.grid{grid-template-columns:minmax(0,1fr)}}
+.rail{display:flex;flex-direction:column;gap:14px}
+.main{display:flex;flex-direction:column;gap:16px}
+.status{font-size:12.5px;color:var(--muted)}
+.status.warn{color:var(--warn)}.status.err{color:var(--loss)}
+.empty{background:var(--surface);border:1px dashed var(--line);border-radius:var(--r);padding:28px;text-align:center;color:var(--muted)}
+.empty h3{color:var(--ink);font-size:18px;margin-bottom:6px}
+</style>
+<section id="view-backtest" class="grid">
+  <aside class="rail">
+    <div class="panel">
+      <h2>What to test</h2>
+      <div class="fields">
+        <div class="field wide"><label class="lbl" for="b-ds">Data</label><select id="b-ds"></select></div>
+        <div class="field"><label class="lbl" for="b-from">From</label><input type="date" id="b-from"></div>
+        <div class="field"><label class="lbl" for="b-to">To</label><input type="date" id="b-to"></div>
+        <div class="field wide"><label class="lbl" for="b-tf">Strategy timeframe</label>
+          <select id="b-tf"><option value="">Same as data</option><option value="1">1 min</option><option value="3">3 min</option><option value="5">5 min</option><option value="15">15 min</option><option value="30">30 min</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option><option value="1440">1 day</option></select></div>
+        <div class="field wide"><label class="lbl" for="b-st">Strategy</label><select id="b-st"></select></div>
+      </div>
+      <div id="b-params" class="fields"></div>
+      <p class="note">The strategy reads candles of the chosen timeframe. Entries, stops and targets are always checked on the stored data, candle by candle.</p>
+    </div>
+
+    <div class="panel">
+      <div class="row" style="justify-content:space-between"><h2>Trade management</h2>
+        <div class="row"><select id="b-preset" aria-label="Saved settings" style="width:auto;max-width:170px"></select><button class="btn small" id="b-savePreset" type="button">Save</button></div></div>
+      <p class="note">Every field is optional. Leave one blank and the strategy's own value is used, or the feature stays off.</p>
+      <div class="row" id="presetSaveRow" hidden><input type="text" id="b-presetName" placeholder="Name these settings" style="flex:1"><button class="btn small primary" id="b-presetOk" type="button">Save settings</button><button class="btn small" id="b-presetCancel" type="button">Cancel</button><button class="btn small danger" id="b-presetDel" type="button" hidden>Delete selected</button></div>
+
+      <details class="sec" open><summary>Capital &amp; costs <span class="sum" id="sum-cost"></span></summary><div class="body">
+        <div class="fields">
+          <div class="field"><label class="lbl" for="m-capital">Capital</label><input type="number" id="m-capital" placeholder="100000" min="0"></div>
+          <div class="field"><label class="lbl" for="m-cur">Currency</label><select id="m-cur"><option value="">From data</option><option>₹</option><option>$</option><option>€</option><option>£</option><option value="-">None</option></select></div>
+          <div class="field"><label class="lbl" for="m-feeIn">Entry fee %</label><input type="number" id="m-feeIn" placeholder="0" step="0.001" min="0"></div>
+          <div class="field"><label class="lbl" for="m-feeOut">Exit fee %</label><input type="number" id="m-feeOut" placeholder="same as entry" step="0.001" min="0"></div>
+          <div class="field"><label class="lbl" for="m-gst">Tax on fees %</label><input type="number" id="m-gst" placeholder="0 (GST 18)" step="1" min="0"></div>
+          <div class="field"><label class="lbl" for="m-slip">Slippage %</label><input type="number" id="m-slip" placeholder="0" step="0.01" min="0"></div>
+        </div>
+        <p class="note">Slippage applies to market and stop fills, including stop losses. Limit and touch entries and targets fill at their price.</p>
+      </div></details>
+
+      <details class="sec" open><summary>Position size <span class="sum" id="sum-size"></span></summary><div class="body">
+        <div class="fields">
+          <div class="field"><label class="lbl" for="m-sizeMode">Method</label><select id="m-sizeMode">
+            <option value="strategy">Strategy decides</option><option value="pct">% of equity</option><option value="riskAmt">Fixed max loss</option><option value="riskPct">Max loss as % of equity</option><option value="qty">Fixed quantity</option></select></div>
+          <div class="field"><label class="lbl" for="m-sizeVal" id="m-sizeValLbl">Value</label><input type="number" id="m-sizeVal" step="any" min="0"></div>
+        </div>
+        <p class="note" id="m-sizeHelp"></p>
+      </div></details>
+
+      <details class="sec" open><summary>Stop loss <span class="sum" id="sum-sl"></span></summary><div class="body">
+        <div class="fields">
+          <div class="field"><label class="lbl" for="m-slMode">From</label><select id="m-slMode"><option value="strategy">Strategy (e.g. R1 / S1)</option><option value="pct">% from entry</option><option value="points">Points from entry</option><option value="none">No stop loss</option></select></div>
+          <div class="field"><label class="lbl" for="m-slVal">Value</label><input type="number" id="m-slVal" step="any" min="0"></div>
+        </div>
+      </div></details>
+
+      <details class="sec"><summary>Take profit <span class="sum" id="sum-tp"></span></summary><div class="body">
+        <div class="fields">
+          <div class="field"><label class="lbl" for="m-tpMode">From</label><select id="m-tpMode"><option value="strategy">Strategy (if it gives one)</option><option value="R">R multiple of the risk</option><option value="pct">% from entry</option><option value="points">Points from entry</option><option value="none">No fixed target</option></select></div>
+          <div class="field"><label class="lbl" for="m-tpVal">Value</label><input type="number" id="m-tpVal" step="any" min="0"></div>
+        </div>
+        <p class="note">Closes whatever is left of the position. R = the distance from entry to the first stop loss.</p>
+      </div></details>
+
+      <details class="sec"><summary>Trailing stop <span class="sum" id="sum-trail"></span></summary><div class="body">
+        <div id="m-trail" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div class="row"><button class="btn small" type="button" data-addtrail="be">+ Breakeven</button><button class="btn small" type="button" data-addtrail="step">+ Step lock</button><button class="btn small" type="button" data-addtrail="dist">+ Trail by distance</button></div>
+        <p class="note">Rules work together and the stop only moves in your favour. Step lock: each time profit reaches the next step, the stop moves to the step before it (2R reached, stop to 1R). Units: R, points, % of price, or money (profit on the full quantity).</p>
+      </div></details>
+
+      <details class="sec"><summary>Partial booking <span class="sum" id="sum-part"></span></summary><div class="body">
+        <div id="m-parts" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div class="row"><button class="btn small" type="button" id="m-addPart">+ Add step</button></div>
+        <p class="note">Each step books a % of the original quantity at its level. What is left rides on the stop loss, trailing and take profit.</p>
+      </div></details>
+
+      <details class="sec"><summary>Rules &amp; asset <span class="sum" id="sum-rules"></span></summary><div class="body">
+        <div class="fields">
+          <div class="field"><label class="lbl" for="m-dir">Trades</label><select id="m-dir"><option value="both">Long and short</option><option value="long">Long only</option><option value="short">Short only</option></select></div>
+          <div class="field"><label class="lbl" for="m-maxOpen">Max open positions</label><input type="number" id="m-maxOpen" placeholder="no limit" min="1" step="1"></div>
+          <div class="field"><label class="lbl" for="m-maxBars">Close after candles</label><input type="number" id="m-maxBars" placeholder="never" min="1" step="1"></div>
+          <div class="field"><label class="lbl" for="m-qtyRound">Quantity rounding</label><select id="m-qtyRound"><option value="down">Round down</option><option value="nearest">Nearest</option></select></div>
+          <div class="field"><label class="lbl" for="m-qtyStep">Quantity step / lot</label><input type="number" id="m-qtyStep" step="any" min="0"></div>
+          <div class="field"><label class="lbl" for="m-minQty">Minimum quantity</label><input type="number" id="m-minQty" step="any" min="0"></div>
+          <div class="field"><label class="lbl" for="m-tick">Price tick</label><input type="number" id="m-tick" step="any" min="0"></div>
+        </div>
+        <p class="note">Blank quantity step, minimum and tick use the values saved with the data.</p>
+      </div></details>
+
+      <button class="btn primary" id="runBtn" type="button" style="padding:12px">Run backtest</button>
+      <div class="status" id="status" role="status"></div>
+    </div>
+  </aside>
+
+  <main class="main" id="results">
+    <div class="empty" id="resEmpty"><h3>Pick data and a strategy, then run</h3><p>Results, charts and every trade will show here.</p></div>
+  </main>
+</section>
+
+<!-- ================= DATA ================= -->
+<style>
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,420px);gap:20px;align-items:start}
+@media (max-width:980px){.cols{grid-template-columns:minmax(0,1fr)}}
+.list{display:flex;flex-direction:column;gap:10px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px;display:flex;flex-direction:column;gap:8px}
+.card h3{font-size:16px;font-weight:600}
+.meta{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.meta b{color:var(--ink);font-weight:500}
+.drop{border:2px dashed var(--line);border-radius:var(--r);padding:18px;text-align:center;color:var(--muted);cursor:pointer}
+.drop.over{border-color:var(--accent);color:var(--ink)}
+.report{font-size:13px;background:var(--sunk);border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:4px}
+.confirm{background:var(--sunk);border-radius:6px;padding:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+</style>
+<section id="view-data" class="cols" hidden>
+  <div class="list" id="dsList"></div>
+  <div class="panel" id="dsForm">
+    <h2 id="dsFormTitle">Add data</h2>
+    <div class="drop" id="dsDrop" tabindex="0" role="button" aria-label="Choose CSV or ZIP files">
+      <b>Choose files</b> or drop them here<br><span class="note">CSV or ZIP, many at once. Binance monthly ZIPs work as they are.</span>
+    </div>
+    <input type="file" id="dsFiles" multiple accept=".csv,.zip,.txt,text/csv,application/zip" hidden>
+    <div class="report" id="dsReport" hidden></div>
+    <div class="fields">
+      <div class="field wide"><label class="lbl" for="ds-name">Name</label><input type="text" id="ds-name" placeholder="ETHUSDT 15m"></div>
+      <div class="field"><label class="lbl" for="ds-symbol">Symbol</label><input type="text" id="ds-symbol" placeholder="ETHUSDT"></div>
+      <div class="field"><label class="lbl" for="ds-cur">Currency</label><select id="ds-cur"><option>$</option><option>₹</option><option>€</option><option>£</option><option value="-">None</option></select></div>
+      <div class="field"><label class="lbl" for="ds-qtyStep">Quantity step / lot</label><input type="number" id="ds-qtyStep" step="any" placeholder="0.001 or 75"></div>
+      <div class="field"><label class="lbl" for="ds-minQty">Minimum quantity</label><input type="number" id="ds-minQty" step="any" placeholder="optional"></div>
+      <div class="field"><label class="lbl" for="ds-tick">Price tick</label><input type="number" id="ds-tick" step="any" placeholder="0.01"></div>
+      <div class="field"><label class="lbl" for="ds-tz">Times in the file</label><select id="ds-tz"><option value="utc">UTC (Binance, most crypto)</option><option value="local">Local exchange time (NSE)</option></select></div>
+      <div class="field wide"><label class="lbl" for="ds-notes">Notes</label><input type="text" id="ds-notes" placeholder="Binance spot, from data.binance.vision"></div>
+    </div>
+    <div class="row"><button class="btn primary" id="dsSave" type="button" disabled>Save data</button><button class="btn" id="dsCancel" type="button" hidden>Cancel</button></div>
+    <p class="err" id="dsErr" hidden></p>
+  </div>
+</section>
+
+<!-- ================= STRATEGIES ================= -->
+<style>
+.stlist button{width:100%;text-align:left;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 12px;cursor:pointer;min-height:44px}
+.stlist button[aria-current="true"]{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.stlist small{display:block;color:var(--muted)}
+.ref{font-size:13px}.ref code{font-family:var(--f-mono);font-size:12.5px;background:var(--sunk);padding:1px 4px;border-radius:3px}
+.ref pre{background:var(--sunk);border-radius:6px;padding:10px;overflow-x:auto;font-size:12.5px;margin:6px 0}
+.ref li{margin:3px 0}
+</style>
+<section id="view-strategies" class="cols" hidden style="grid-template-columns:minmax(0,280px) minmax(0,1fr)">
+  <div class="list">
+    <button class="btn primary" id="stNew" type="button">+ New strategy</button>
+    <div class="list stlist" id="stList"></div>
+  </div>
+  <div class="panel">
+    <div class="fields"><div class="field wide"><label class="lbl" for="st-name">Name</label><input type="text" id="st-name"></div></div>
+    <div class="field"><label class="lbl" for="st-code">Code (JavaScript)</label><textarea id="st-code" rows="24" spellcheck="false"></textarea></div>
+    <div class="row"><button class="btn primary" id="stSave" type="button">Save</button><button class="btn" id="stTest" type="button">Check on selected data</button><button class="btn" id="stDup" type="button">Duplicate</button><button class="btn danger" id="stDel" type="button">Delete</button></div>
+    <div class="confirm" id="stDelConfirm" hidden><span>Delete this strategy on every device?</span><button class="btn small danger" id="stDelYes" type="button">Delete</button><button class="btn small" id="stDelNo" type="button">Keep</button></div>
+    <p class="status" id="stStatus"></p>
+    <details class="ref"><summary style="cursor:pointer;color:var(--accent);font-weight:500">How to write a strategy</summary>
+      <p>Your code is the body of <code>function (bars, ta, params, ctx)</code>. <code>bars[i]</code> is <code>{t, open, high, low, close, volume}</code> at the strategy timeframe (<code>t</code> = time in ms, UTC). Return one of three things:</p>
+      <p><b>1. A position per candle.</b> An array as long as <code>bars</code>: <code>1</code> long, <code>-1</code> short, <code>0</code> flat. A change at candle i is traded at the open of candle i+1. An item can also be an object such as <code>{side: 1, sl: 2450}</code> to give the stop loss for that entry.</p>
+      <p><b>2. Orders.</b> <code>return { orders, exits }</code>. Each order:</p>
+      <ul>
+        <li><code>side</code>: 1 or -1, <code>from</code>: first candle it can fill, <code>until</code>: last candle (default = from)</li>
+        <li><code>type</code>: <code>"market"</code> (open of <code>from</code>), <code>"limit"</code>, <code>"stop"</code>, or <code>"touch"</code> (fills exactly at <code>price</code> once a candle reaches it)</li>
+        <li><code>price</code>, <code>sl</code>, <code>tp</code> (prices), <code>group</code> (orders in a group cancel each other once one fills), <code>tag</code> (a label)</li>
+        <li>optional sizing the strategy wants: <code>qty</code>, <code>size</code> (% equity) or <code>risk</code> (% equity lost at the stop)</li>
+      </ul>
+      <p>An order that can fill at candle <code>from</code> may only use data up to that candle's open. Exits: <code>{at, side, tag}</code> closes matching positions at the open of candle <code>at</code>.</p>
+      <p><b>3. Your own trades.</b> <code>return { trades: [{side, entryIndex, entryPrice, exitIndex, exitPrice, qty}] }</code>. Trade management is then skipped; only fees and slippage are added.</p>
+      <p><b>Settings you can change before each run:</b> add lines like <code>// @param SL_BUFFER = 2  points</code>. They show up on the Backtest tab and arrive in <code>params.SL_BUFFER</code>.</p>
+      <p><b>Indicators in <code>ta</code>:</b> sma, ema, wma, rsi, roc, stdev, bb(arr,n,k), macd(arr,f,s,sig), atr(bars,n), highest, lowest, crossAbove(a,b,i), crossBelow(a,b,i), cpr(high,low,close).</p>
+    </details>
+  </div>
+</section>
+
+<!-- ================= SETTINGS ================= -->
+<section id="view-settings" hidden style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:20px;align-items:start">
+  <div class="panel">
+    <h2>Sync between devices</h2>
+    <p class="note">Your data and strategies sync through your own free Supabase project. Without it everything stays on this device.</p>
+    <div class="fields">
+      <div class="field wide"><label class="lbl" for="sy-url">Supabase project URL</label><input type="url" id="sy-url" placeholder="https://abcd1234.supabase.co"></div>
+      <div class="field wide"><label class="lbl" for="sy-key">Supabase anon public key</label><input type="text" id="sy-key" placeholder="eyJhbGciOi…" autocomplete="off"></div>
+    </div>
+    <div class="row"><button class="btn" id="sySaveCfg" type="button">Save project</button></div>
+    <div id="syAuth" class="fields">
+      <div class="field wide"><label class="lbl" for="sy-email">Email</label><input type="email" id="sy-email" autocomplete="username"></div>
+      <div class="field wide"><label class="lbl" for="sy-pass">Password</label><input type="password" id="sy-pass" autocomplete="current-password"></div>
+    </div>
+    <div class="row"><button class="btn primary" id="sySignIn" type="button">Sign in</button><button class="btn" id="sySignUp" type="button">Create account</button><button class="btn" id="sySignOut" type="button">Sign out</button><button class="btn" id="sySync" type="button">Sync now</button></div>
+    <p class="status" id="syStatus"></p>
+  </div>
+  <div class="panel">
+    <h2>Backup</h2>
+    <p class="note">One file with every dataset, strategy and saved setting. Keep a copy somewhere safe; restoring keeps whatever is newer.</p>
+    <div class="row"><button class="btn" id="bkDown" type="button">Download backup</button><label class="btn" for="bkFile">Restore from file</label><input type="file" id="bkFile" accept=".zip,application/zip" hidden></div>
+    <p class="status" id="bkStatus"></p>
+    <h2 style="margin-top:8px">Display</h2>
+    <div class="fields">
+      <div class="field"><label class="lbl" for="pref-tz">Show UTC data in</label><select id="pref-tz"><option value="0">UTC</option><option value="330">IST (UTC+5:30)</option></select></div>
+    </div>
+    <p class="note" id="storeInfo"></p>
+  </div>
+</section>
+
+</div>
+
+<script src="js/vendor/fflate.min.js"></script>
+<script src="js/vendor/supabase.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/data.js"></script>
+<script src="js/store.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

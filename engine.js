@@ -1,0 +1,493 @@
+/* Backtest Bench engine: indicators, resampling, strategy output, trade management, metrics.
+   Works in the browser (window.BBEngine) and in Node (require). No DOM access here. */
+(function (root, factory) {
+  const m = factory();
+  if (typeof module === "object" && module.exports) module.exports = m;
+  else root.BBEngine = m;
+})(typeof self !== "undefined" ? self : this, function () {
+  "use strict";
+
+  /* ------------------------------------------------------------------ */
+  /* Indicators                                                          */
+  /* ------------------------------------------------------------------ */
+  const ta = {
+    sma(a, n) { const o = new Array(a.length).fill(NaN); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i]; if (i >= n) s -= a[i - n]; if (i >= n - 1) o[i] = s / n; } return o; },
+    ema(a, n) { const o = new Array(a.length).fill(NaN); const k = 2 / (n + 1); let e = NaN, s = 0; for (let i = 0; i < a.length; i++) { if (i < n - 1) { s += a[i]; continue; } if (i === n - 1) { s += a[i]; e = s / n; } else e = a[i] * k + e * (1 - k); o[i] = e; } return o; },
+    wma(a, n) { const o = new Array(a.length).fill(NaN); const d = n * (n + 1) / 2; for (let i = n - 1; i < a.length; i++) { let s = 0; for (let j = 0; j < n; j++) s += a[i - j] * (n - j); o[i] = s / d; } return o; },
+    stdev(a, n) { const o = new Array(a.length).fill(NaN); for (let i = n - 1; i < a.length; i++) { let m = 0; for (let j = i - n + 1; j <= i; j++) m += a[j]; m /= n; let v = 0; for (let j = i - n + 1; j <= i; j++) v += (a[j] - m) ** 2; o[i] = Math.sqrt(v / n); } return o; },
+    rsi(a, n) { const o = new Array(a.length).fill(NaN); let g = 0, l = 0; for (let i = 1; i < a.length; i++) { const d = a[i] - a[i - 1], up = Math.max(d, 0), dn = Math.max(-d, 0); if (i <= n) { g += up; l += dn; if (i === n) { g /= n; l /= n; o[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); } } else { g = (g * (n - 1) + up) / n; l = (l * (n - 1) + dn) / n; o[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); } } return o; },
+    roc(a, n) { return a.map((v, i) => (i >= n && a[i - n] ? (v / a[i - n] - 1) * 100 : NaN)); },
+    bb(a, n, k) { const m = ta.sma(a, n), sd = ta.stdev(a, n); return { mid: m, upper: m.map((v, i) => v + k * sd[i]), lower: m.map((v, i) => v - k * sd[i]) }; },
+    macd(a, f, s, g) { const ef = ta.ema(a, f), es = ta.ema(a, s); const m = ef.map((v, i) => v - es[i]); const first = m.findIndex(Number.isFinite); const sig = new Array(a.length).fill(NaN); if (first >= 0) { const e = ta.ema(m.slice(first), g); for (let i = 0; i < e.length; i++) sig[first + i] = e[i]; } return { macd: m, signal: sig, hist: m.map((v, i) => v - sig[i]) }; },
+    atr(bars, n) { const tr = bars.map((b, i) => (i === 0 ? b.high - b.low : Math.max(b.high - b.low, Math.abs(b.high - bars[i - 1].close), Math.abs(b.low - bars[i - 1].close)))); const o = new Array(bars.length).fill(NaN); let a = 0; for (let i = 0; i < tr.length; i++) { if (i < n) { a += tr[i]; if (i === n - 1) { a /= n; o[i] = a; } } else { a = (a * (n - 1) + tr[i]) / n; o[i] = a; } } return o; },
+    highest(a, n) { const o = new Array(a.length).fill(NaN); for (let i = n - 1; i < a.length; i++) { let m = -Infinity; for (let j = i - n + 1; j <= i; j++) if (a[j] > m) m = a[j]; o[i] = m; } return o; },
+    lowest(a, n) { const o = new Array(a.length).fill(NaN); for (let i = n - 1; i < a.length; i++) { let m = Infinity; for (let j = i - n + 1; j <= i; j++) if (a[j] < m) m = a[j]; o[i] = m; } return o; },
+    crossAbove(a, b, i) { const B = j => (typeof b === "number" ? b : b[j]); return i > 0 && a[i] > B(i) && a[i - 1] <= B(i - 1); },
+    crossBelow(a, b, i) { const B = j => (typeof b === "number" ? b : b[j]); return i > 0 && a[i] < B(i) && a[i - 1] >= B(i - 1); },
+    /** Central Pivot Range from one period's high, low and close. */
+    cpr(h, l, c) { const pp = (h + l + c) / 3, bc = (h + l) / 2, tc = 2 * pp - bc; return { pp, bc, tc, upper: Math.max(tc, bc), lower: Math.min(tc, bc), r1: 2 * pp - l, s1: 2 * pp - h, r2: pp + (h - l), s2: pp - (h - l) }; },
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* Resampling: strategy timeframe built from the stored (base) data    */
+  /* ------------------------------------------------------------------ */
+  function baseStepMs(bars) {
+    const d = [];
+    for (let i = 1; i < Math.min(bars.length, 400); i++) d.push(bars[i].t - bars[i - 1].t);
+    d.sort((a, b) => a - b);
+    return d.length ? d[Math.floor(d.length / 2)] : 60000;
+  }
+  /** Returns strategy bars; each keeps i0..i1, the base rows it was built from. */
+  function resample(bars, minutes) {
+    const ms = (minutes || 0) * 60000;
+    if (!ms || ms <= baseStepMs(bars)) return bars.map((b, i) => ({ t: b.t, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, i0: i, i1: i }));
+    const out = [];
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i], k = Math.floor(b.t / ms) * ms, c = out[out.length - 1];
+      if (c && c.t === k) { if (b.high > c.high) c.high = b.high; if (b.low < c.low) c.low = b.low; c.close = b.close; c.volume += b.volume; c.i1 = i; }
+      else out.push({ t: k, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, i0: i, i1: i });
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Strategy parameters: lines like  // @param SL_BUFFER = 2  points    */
+  /* ------------------------------------------------------------------ */
+  function parseParams(code) {
+    const out = [];
+    const re = /^\s*\/\/\s*@param\s+([A-Za-z_]\w*)\s*=\s*("[^"]*"|\S+)\s*(.*)$/gm;
+    let m;
+    while ((m = re.exec(code))) {
+      let v = m[2];
+      if (/^".*"$/.test(v)) v = v.slice(1, -1);
+      else if (v === "true" || v === "false") v = v === "true";
+      else if (Number.isFinite(+v)) v = +v;
+      out.push({ name: m[1], value: v, desc: m[3].trim() });
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Normalise what a strategy returns                                   */
+  /* ------------------------------------------------------------------ */
+  const fin = x => (x == null || x === "" ? undefined : Number.isFinite(+x) ? +x : undefined);
+  function sideOf(v) {
+    if (typeof v === "string") return /^(long|buy)/i.test(v) ? 1 : /^(short|sell)/i.test(v) ? -1 : 0;
+    if (v === true) return 1;
+    return +v > 0 ? 1 : +v < 0 ? -1 : 0;
+  }
+  const ORDER_FIELDS = ["sl", "tp", "slPct", "tpPct", "slPoints", "tpPoints", "qty", "size", "risk"];
+
+  function normalize(out, n) {
+    if (out && !Array.isArray(out) && !ArrayBuffer.isView(out) && typeof out === "object") {
+      if (Array.isArray(out.trades)) return { mode: "trades", trades: out.trades, orders: [], exits: [] };
+      if (Array.isArray(out.orders) || Array.isArray(out.exits)) {
+        const orders = (out.orders || []).map((o, k) => normOrder(o, k, n));
+        const exits = (out.exits || []).map((e, k) => {
+          const at = e.at ?? e.index ?? e.from;
+          if (!Number.isInteger(at) || at < 0 || at >= n) throw new Error(`Exit ${k + 1}: "at" must be a bar number from 0 to ${n - 1}.`);
+          return { at, side: e.side != null ? sideOf(e.side) : 0, tag: e.tag, id: e.id, reason: e.reason || "Strategy exit" };
+        });
+        return { mode: "orders", orders, exits };
+      }
+    }
+    if (Array.isArray(out) || ArrayBuffer.isView(out)) {
+      if (out.length !== n) throw new Error(`The strategy returned ${out.length} values but there are ${n} bars.`);
+      const orders = [], exits = [];
+      let cur = 0;
+      for (let i = 0; i < n; i++) {
+        const v = out[i];
+        let d, spec = null;
+        if (v && typeof v === "object") {
+          const raw = v.side ?? v.pos ?? v.signal ?? v.dir;
+          if (raw === undefined) throw new Error(`Bar ${i}: the object has no "side". Add side: 1 (long), -1 (short) or 0 (flat).`);
+          d = sideOf(raw); spec = v;
+        } else d = sideOf(v || 0);
+        if (d !== cur) {
+          if (i + 1 < n) {
+            if (cur !== 0) exits.push({ at: i + 1, side: cur, reason: "Signal" });
+            if (d !== 0) {
+              const o = { side: d, type: "market", from: i + 1, until: i + 1, tag: spec && spec.tag ? String(spec.tag) : "" };
+              if (spec) for (const f of ORDER_FIELDS) { const x = fin(spec[f]); if (x !== undefined) o[f] = x; }
+              orders.push(o);
+            }
+          }
+          cur = d;
+        }
+      }
+      return { mode: "orders", orders, exits };
+    }
+    throw new Error("The strategy must return an array (1 long, -1 short, 0 flat), { orders: [...] }, or { trades: [...] }.");
+  }
+
+  function normOrder(o, k, n) {
+    const where = `Order ${k + 1}`;
+    if (!o || typeof o !== "object") throw new Error(`${where}: each order must be an object.`);
+    const side = sideOf(o.side);
+    if (!side) throw new Error(`${where}: side must be 1 (long) or -1 (short).`);
+    const from = o.from ?? o.index ?? o.at;
+    if (!Number.isInteger(from) || from < 0 || from >= n) throw new Error(`${where}: "from" must be a bar number from 0 to ${n - 1}.`);
+    const price = fin(o.price);
+    let type = String(o.type || (price !== undefined ? "touch" : "market")).toLowerCase();
+    if (!["market", "limit", "stop", "touch"].includes(type)) throw new Error(`${where}: type must be market, limit, stop or touch.`);
+    if (type !== "market" && price === undefined) throw new Error(`${where}: a ${type} order needs a price.`);
+    let until = o.until ?? from;
+    if (type === "market") until = from;
+    if (!Number.isInteger(until) || until < from) throw new Error(`${where}: "until" must be a bar number not before "from".`);
+    until = Math.min(until, n - 1);
+    const r = { side, type, from, until, price, group: o.group != null ? String(o.group) : null, tag: o.tag != null ? String(o.tag) : "", id: o.id };
+    for (const f of ORDER_FIELDS) { const x = fin(o[f]); if (x !== undefined) r[f] = x; }
+    return r;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Trade management config: every field optional                       */
+  /* ------------------------------------------------------------------ */
+  function defaults(cfg) {
+    const c = Object.assign({}, cfg);
+    c.capital = fin(c.capital) ?? 100000;
+    c.feeIn = fin(c.feeIn) ?? 0;
+    c.feeOut = fin(c.feeOut) ?? c.feeIn;
+    c.slip = fin(c.slip) ?? 0;
+    c.size = Object.assign({ mode: "strategy" }, c.size);
+    c.sl = Object.assign({ mode: "strategy" }, c.sl);
+    c.tp = Object.assign({ mode: "strategy" }, c.tp);
+    c.trail = (c.trail || []).filter(Boolean);
+    c.partials = (c.partials || []).filter(p => fin(p.at) !== undefined && fin(p.pct) > 0);
+    c.maxBars = fin(c.maxBars);
+    c.maxOpen = fin(c.maxOpen);
+    c.direction = c.direction || "both";
+    c.qtyStep = fin(c.qtyStep);
+    c.minQty = fin(c.minQty);
+    c.tick = fin(c.tick);
+    c.qtyRound = c.qtyRound || "down";
+    return c;
+  }
+
+  const decimalsOf = x => { const s = String(x); if (/e-/i.test(s)) return +s.split(/e-/i)[1]; const p = s.split(".")[1]; return p ? p.length : 0; };
+
+  /* ------------------------------------------------------------------ */
+  /* The simulator                                                        */
+  /* ------------------------------------------------------------------ */
+  /**
+   * base: stored bars (finest data; every fill is checked on these)
+   * sb:   strategy bars from resample(base, tf); each has i0..i1
+   * norm: normalize(strategyOutput, sb.length)
+   * cfg:  trade management (see defaults)
+   */
+  function run(base, sb, norm, cfgIn) {
+    const cfg = defaults(cfgIn);
+    if (norm.mode === "trades") return runTradeList(base, sb, norm.trades, cfg);
+
+    const n = base.length;
+    const slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
+    const tickDec = cfg.tick ? decimalsOf(cfg.tick) : null;
+    const roundPx = x => (cfg.tick ? +(Math.round(x / cfg.tick) * cfg.tick).toFixed(tickDec) : x);
+    const qDec = cfg.qtyStep ? decimalsOf(cfg.qtyStep) : null;
+    const roundQty = q => {
+      if (!cfg.qtyStep) return q;
+      const k = q / cfg.qtyStep;
+      const steps = cfg.qtyRound === "nearest" ? Math.round(k + 1e-9) : Math.floor(k + 1e-9);
+      return +(steps * cfg.qtyStep).toFixed(qDec);
+    };
+
+    // orders in base-bar terms
+    const orders = norm.orders.map((o, k) => Object.assign({}, o, { k, f0: sb[o.from].i0, f1: sb[o.until].i1 }))
+      .sort((a, b) => a.f0 - b.f0 || a.k - b.k);
+    const exitsAt = new Map();
+    for (const e of norm.exits) { const j = sb[e.at].i0; if (!exitsAt.has(j)) exitsAt.set(j, []); exitsAt.get(j).push(e); }
+
+    let cash = cfg.capital, lastEq = cfg.capital, ptr = 0, nextId = 1;
+    let active = [], open = [];
+    const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
+    const diag = { skippedMaxOpen: 0, skippedDirection: 0, skippedNoStop: 0, skippedTooSmall: 0, badStop: 0, expired: 0, filled: 0 };
+
+    const toPts = (v, unit, p, refPx) => {
+      v = fin(v); if (v === undefined) return null;
+      switch (unit) {
+        case "R": return p.risk ? v * p.risk : null;
+        case "pct": return (refPx ?? p.entry) * v / 100;
+        case "money": return p.qty0 ? v / p.qty0 : null;
+        default: return v; // points
+      }
+    };
+
+    function finish(p) {
+      const gross = p.exits.reduce((a, x) => a + p.side * x.qty * (x.price - p.entry), 0);
+      const fees = p.fees;
+      const exitVal = p.exits.reduce((a, x) => a + x.qty * x.price, 0);
+      const last = p.exits[p.exits.length - 1];
+      trades.push({
+        id: p.id, dir: p.side, tag: p.tag, ei: p.ei, xi: last.j, entry: p.entry, exit: exitVal / p.qty0,
+        qty: p.qty0, sl: p.initSl, tp: p.tp0, exits: p.exits, pnl: gross - fees, gross, fees,
+        ret: (gross - fees) / (p.qty0 * p.entry), r: p.risk ? gross / (p.qty0 * p.risk) : null,
+        bars: last.j - p.ei, reason: last.reason, mfe: p.mfe, mae: p.mae,
+      });
+    }
+
+    function exitPart(p, q, px, j, reason) {
+      q = Math.min(q, p.qty);
+      if (!(q > 0)) return;
+      const fee = q * px * feeOut;
+      cash += p.side * q * (px - p.entry) - fee;
+      p.fees += fee;
+      p.qty = +(p.qty - q).toFixed(12);
+      p.exits.push({ j, price: px, qty: q, reason });
+      if (p.qty <= 1e-12 || (cfg.minQty && p.qty < cfg.minQty - 1e-12 && p.qty > 0 && reason !== "End of data")) {
+        if (p.qty > 1e-12) { const r = p.qty; p.qty = 0; const f2 = r * px * feeOut; cash += p.side * r * (px - p.entry) - f2; p.fees += f2; p.exits.push({ j, price: px, qty: r, reason }); }
+        p.closed = true; finish(p);
+      }
+    }
+
+    const slReason = p => (p.sl === p.initSl ? "Stop loss" : p.side * (p.sl - p.entry) > 0 ? "Trailing SL (profit)" : "Trailing SL");
+
+    function updateTrail(p) {
+      if (!cfg.trail.length) return;
+      const s = p.side, move = s * (p.ext - p.entry);
+      let best = p.sl;
+      const consider = c => { if (c == null || !Number.isFinite(c)) return; c = roundPx(c); if (best == null || s * (c - best) > 0) best = c; };
+      for (const r of cfg.trail) {
+        if (r.type === "be") {
+          const at = toPts(r.at, r.atUnit || "R", p); if (at == null || move < at) continue;
+          const off = toPts(r.offset || 0, r.offsetUnit || "R", p) || 0;
+          consider(p.entry + s * off);
+        } else if (r.type === "step") {
+          const every = toPts(r.every, r.unit || "R", p); if (!every || every <= 0) continue;
+          const k = Math.floor(move / every);
+          if (k >= (fin(r.start) ?? 1)) consider(p.entry + s * (k - 1) * every);
+        } else if (r.type === "dist") {
+          const after = toPts(r.after || 0, r.afterUnit || "R", p);
+          if (after == null || move < after) continue;
+          const d = toPts(r.dist, r.unit || "points", p, p.ext); if (!d || d <= 0) continue;
+          consider(p.ext - s * d);
+        }
+      }
+      p.sl = best;
+    }
+
+    // one base bar for one open position; full = position existed at the bar's open
+    function manage(p, b, j, full) {
+      const s = p.side;
+      if (p.sl != null) {
+        if (full && (s > 0 ? b.open <= p.sl : b.open >= p.sl)) { exitPart(p, p.qty, b.open * (1 - s * slip), j, slReason(p)); return; }
+        if (s > 0 ? b.low <= p.sl : b.high >= p.sl) { exitPart(p, p.qty, p.sl * (1 - s * slip), j, slReason(p)); return; }
+      }
+      if (!full) return; // entry inside the bar: only the stop is checked, order of moves is unknown
+      // excursion stats
+      const fav = s > 0 ? b.high : b.low, adv = s > 0 ? b.low : b.high;
+      p.mfe = Math.max(p.mfe, s * (fav - p.entry)); p.mae = Math.min(p.mae, s * (adv - p.entry));
+      // targets: partial steps then final take profit
+      for (const t of p.targets) {
+        if (t.done || p.closed) continue;
+        const L = t.price;
+        if (s > 0 ? b.high >= L : b.low <= L) {
+          const px = (s > 0 ? b.open >= L : b.open <= L) ? b.open : L;
+          t.done = true;
+          if (t.final) { exitPart(p, p.qty, px, j, "Take profit"); break; }
+          let q = roundQty(p.qty0 * t.pct / 100);
+          if (!(q > 0)) continue;
+          exitPart(p, Math.min(q, p.qty), px, j, `Partial ${t.n}`);
+          if (!p.closed && t.moveSl && t.moveSl !== "none") {
+            const lvl = t.moveSl === "be" ? p.entry : t.prev;
+            if (p.sl == null || s * (lvl - p.sl) > 0) p.sl = lvl;
+          }
+        }
+      }
+      if (p.closed) return;
+      if (cfg.maxBars && j - p.ei >= cfg.maxBars) { exitPart(p, p.qty, b.close * (1 - s * slip), j, "Time exit"); return; }
+      p.ext = s > 0 ? Math.max(p.ext, b.high) : Math.min(p.ext, b.low);
+      updateTrail(p);
+    }
+
+    function openPos(o, px, j) {
+      if ((cfg.direction === "long" && o.side < 0) || (cfg.direction === "short" && o.side > 0)) { diag.skippedDirection++; return null; }
+      if (cfg.maxOpen && open.length >= cfg.maxOpen) { diag.skippedMaxOpen++; return null; }
+      const s = o.side;
+      let sl = null;
+      const sm = cfg.sl.mode, sv = fin(cfg.sl.value);
+      if (sm === "pct" && sv) sl = px * (1 - s * sv / 100);
+      else if (sm === "points" && sv) sl = px - s * sv;
+      else if (sm === "strategy") sl = o.sl ?? (o.slPct != null ? px * (1 - s * o.slPct / 100) : o.slPoints != null ? px - s * o.slPoints : null);
+      if (sl != null && !Number.isFinite(sl)) sl = null;
+      const risk = sl != null ? Math.abs(px - sl) : null;
+      const eqNow = lastEq;
+      let qty;
+      const zm = cfg.size.mode, zv = fin(cfg.size.value);
+      if (zm === "pct" && zv) qty = eqNow * zv / 100 / px;
+      else if (zm === "riskAmt" && zv) { if (!risk) { diag.skippedNoStop++; return null; } qty = zv / risk; }
+      else if (zm === "riskPct" && zv) { if (!risk) { diag.skippedNoStop++; return null; } qty = eqNow * zv / 100 / risk; }
+      else if (zm === "qty" && zv) qty = zv;
+      else {
+        if (o.qty != null) qty = o.qty;
+        else if (o.risk != null && risk) qty = eqNow * o.risk / 100 / risk;
+        else if (o.size != null) qty = eqNow * o.size / 100 / px;
+        else qty = eqNow / px;
+      }
+      qty = roundQty(qty);
+      if (!(qty > 0) || (cfg.minQty && qty < cfg.minQty)) { diag.skippedTooSmall++; return null; }
+      let tp = null;
+      const tm = cfg.tp.mode, tv = fin(cfg.tp.value);
+      if (tm === "pct" && tv) tp = px * (1 + s * tv / 100);
+      else if (tm === "points" && tv) tp = px + s * tv;
+      else if (tm === "R" && tv) tp = risk ? px + s * tv * risk : null;
+      else if (tm === "strategy") tp = o.tp ?? (o.tpPct != null ? px * (1 + s * o.tpPct / 100) : o.tpPoints != null ? px + s * o.tpPoints : null);
+      const fee = qty * px * feeIn;
+      cash -= fee;
+      const p = { id: nextId++, side: s, tag: o.tag || "", entry: px, ei: j, qty0: qty, qty, sl, initSl: sl, risk, tp0: tp, fees: fee, exits: [], ext: px, mfe: 0, mae: 0, closed: false, targets: [] };
+      // partial steps (sorted by distance) and final target
+      const steps = [];
+      cfg.partials.forEach((ps, k) => { const d = toPts(ps.at, ps.unit || "R", p); if (d != null && d > 0) steps.push({ d, pct: +ps.pct, moveSl: ps.moveSl || "none", n: k + 1 }); });
+      steps.sort((a, b) => a.d - b.d);
+      let prev = px;
+      for (const st of steps) { const price = px + s * st.d; p.targets.push({ price, pct: st.pct, moveSl: st.moveSl, prev, n: st.n }); prev = price; }
+      if (tp != null) p.targets.push({ price: tp, final: true });
+      p.targets.sort((a, b) => s * (a.price - b.price));
+      if (sl != null && (s > 0 ? sl >= px : sl <= px)) diag.badStop++;
+      open.push(p);
+      diag.filled++;
+      return p;
+    }
+
+    function fillAt(o, b, j) {
+      const s = o.side, P = o.price;
+      if (o.type === "market") return j === o.f0 ? { px: b.open * (1 + s * slip), atOpen: true } : null;
+      if (o.type === "limit") {
+        if (s > 0 ? b.open <= P : b.open >= P) return { px: b.open, atOpen: true };
+        if (s > 0 ? b.low <= P : b.high >= P) return { px: P };
+        return null;
+      }
+      if (o.type === "stop") {
+        if (s > 0 ? b.open >= P : b.open <= P) return { px: b.open * (1 + s * slip), atOpen: true };
+        if (s > 0 ? b.high >= P : b.low <= P) return { px: P * (1 + s * slip) };
+        return null;
+      }
+      // touch: filled exactly at the level when the candle's range includes it
+      if (b.low <= P && P <= b.high) return { px: P, atOpen: b.open === P };
+      return null;
+    }
+
+    for (let j = 0; j < n; j++) {
+      const b = base[j];
+      // 1. strategy exits at this candle's open
+      const ex = exitsAt.get(j);
+      if (ex) for (const e of ex) for (const p of open) {
+        if (p.closed) continue;
+        if (e.side && p.side !== e.side) continue;
+        if (e.tag != null && e.tag !== "" && p.tag !== String(e.tag)) continue;
+        exitPart(p, p.qty, b.open * (1 - p.side * slip), j, e.reason);
+      }
+      open = open.filter(p => !p.closed);
+      // 2. positions that were open before this candle
+      for (const p of open) manage(p, b, j, true);
+      open = open.filter(p => !p.closed);
+      // 3. pending orders
+      while (ptr < orders.length && orders[ptr].f0 <= j) active.push(orders[ptr++]);
+      if (active.length) {
+        const fills = [];
+        for (const o of active) { const f = fillAt(o, b, j); if (f) fills.push({ o, f }); }
+        if (fills.length) {
+          fills.sort((a, c) => Math.abs(a.f.px - b.open) - Math.abs(c.f.px - b.open) || a.o.k - c.o.k);
+          const usedGroups = new Set(), done = new Set();
+          for (const { o, f } of fills) {
+            if (o.group && usedGroups.has(o.group)) continue;
+            const p = openPos(o, f.px, j);
+            done.add(o);
+            if (o.group) usedGroups.add(o.group);
+            if (p) manage(p, b, j, !!f.atOpen);
+          }
+          active = active.filter(o => !done.has(o) && !(o.group && usedGroups.has(o.group)));
+          open = open.filter(p => !p.closed);
+        }
+        const before = active.length;
+        active = active.filter(o => o.f1 > j);
+        diag.expired += before - active.length;
+      }
+      // 4. equity at close
+      let u = 0;
+      for (const p of open) u += p.side * p.qty * (b.close - p.entry);
+      if (open.length) inPos[j] = 1;
+      eq[j] = cash + u;
+      lastEq = eq[j];
+    }
+    for (const p of open) exitPart(p, p.qty, base[n - 1].close, n - 1, "End of data");
+    eq[n - 1] = cash;
+    trades.sort((a, b) => a.ei - b.ei || a.id - b.id);
+    return { eq, trades, inPos, diag, cfg };
+  }
+
+  /* Strategy that simulates its own trades: only fees and slippage are added */
+  function runTradeList(base, sb, list, cfg) {
+    const n = base.length, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
+    const cashD = new Float64Array(n), trades = [];
+    list.forEach((t, k) => {
+      const w = `Trade ${k + 1}`;
+      const side = sideOf(t.side);
+      if (!side) throw new Error(`${w}: side must be 1 or -1.`);
+      if (!Number.isInteger(t.entryIndex) || t.entryIndex < 0 || t.entryIndex >= sb.length) throw new Error(`${w}: entryIndex must be a bar number from 0 to ${sb.length - 1}.`);
+      if (!(+t.entryPrice > 0) || !(+t.qty > 0)) throw new Error(`${w}: entryPrice and qty are required.`);
+      const ei = sb[t.entryIndex].i0;
+      let xi, xp, reason;
+      if (t.exitIndex == null) { xi = n - 1; xp = base[n - 1].close; reason = t.reason || "End of data"; }
+      else { xi = Math.max(ei, sb[t.exitIndex].i1); xp = +t.exitPrice; reason = t.reason || "Exit"; }
+      const ef = +t.entryPrice * (1 + side * slip), xf = xp * (1 - side * slip), q = +t.qty;
+      const ec = q * ef * feeIn, xc = q * xf * feeOut, gross = side * q * (xf - ef);
+      cashD[ei] -= ec; cashD[xi] += gross - xc;
+      trades.push({ id: k + 1, dir: side, tag: t.tag || "", ei, xi, entry: ef, exit: xf, qty: q, sl: fin(t.sl) ?? null, tp: fin(t.tp) ?? null, exits: [{ j: xi, price: xf, qty: q, reason }], pnl: gross - ec - xc, gross, fees: ec + xc, ret: (gross - ec - xc) / (q * ef), r: null, bars: xi - ei, reason, mfe: 0, mae: 0 });
+    });
+    trades.sort((a, b) => a.ei - b.ei || a.xi - b.xi);
+    const eq = new Float64Array(n), inPos = new Uint8Array(n);
+    let cash = cfg.capital, k = 0, act = [];
+    for (let i = 0; i < n; i++) {
+      while (k < trades.length && trades[k].ei === i) act.push(trades[k++]);
+      cash += cashD[i];
+      let u = 0;
+      if (act.length) { inPos[i] = 1; const c = base[i].close; act = act.filter(t => { if (t.xi > i) { u += t.dir * t.qty * (c - t.entry); return true; } return false; }); }
+      eq[i] = cash + u;
+    }
+    return { eq, trades, inPos, diag: { selfManaged: true }, cfg };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Metrics                                                              */
+  /* ------------------------------------------------------------------ */
+  function metrics(bars, r, capital) {
+    const { eq, trades, inPos } = r, n = bars.length, cap = capital;
+    const years = Math.max((bars[n - 1].t - bars[0].t) / (365.25 * 864e5), 1 / 365);
+    const ppy = (n - 1) / years;
+    let mean = 0, m2 = 0, dn = 0, cnt = 0;
+    for (let i = 1; i < n; i++) { const x = eq[i - 1] > 0 ? eq[i] / eq[i - 1] - 1 : 0; cnt++; const d = x - mean; mean += d / cnt; m2 += d * (x - mean); dn += Math.min(x, 0) ** 2; }
+    const sd = cnt ? Math.sqrt(m2 / cnt) : 0, dsd = cnt ? Math.sqrt(dn / cnt) : 0;
+    let peak = -Infinity, mdd = 0, mddAbs = 0, longest = 0, cur = 0;
+    const dd = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      if (eq[i] > peak) { peak = eq[i]; cur = 0; } else cur++;
+      longest = Math.max(longest, cur);
+      dd[i] = peak > 0 ? eq[i] / peak - 1 : 0;
+      if (dd[i] < mdd) mdd = dd[i];
+      if (eq[i] - peak < mddAbs) mddAbs = eq[i] - peak;
+    }
+    const end = eq[n - 1], net = end - cap, tot = end / cap - 1, cagr = end > 0 ? Math.pow(end / cap, 1 / years) - 1 : -1;
+    const bh = new Float64Array(n); for (let i = 0; i < n; i++) bh[i] = cap * bars[i].close / bars[0].close;
+    const bhTot = bars[n - 1].close / bars[0].close - 1;
+    let bpk = -Infinity, bmdd = 0; for (const v of bh) { bpk = Math.max(bpk, v); bmdd = Math.min(bmdd, v / bpk - 1); }
+    let gw = 0, gl = 0, nw = 0, rw = 0, rl = 0, mcl = 0, c = 0, fees = 0, best = -Infinity, worst = Infinity, sumBars = 0, rs = 0, rn = 0;
+    for (const t of trades) {
+      fees += t.fees || 0; sumBars += t.bars;
+      if (t.pnl > 0) { gw += t.pnl; nw++; rw += t.ret; c = 0; } else { gl -= t.pnl; rl += t.ret; c++; mcl = Math.max(mcl, c); }
+      best = Math.max(best, t.ret); worst = Math.min(worst, t.ret);
+      if (t.r != null) { rs += t.r; rn++; }
+    }
+    const N = trades.length;
+    let ex = 0; for (let i = 0; i < n; i++) ex += inPos[i];
+    return {
+      eq, dd, bh, net, tot, cagr, mdd, mddAbs, bhTot, bhCagr: Math.pow(Math.max(1 + bhTot, 1e-9), 1 / years) - 1, bmdd,
+      sharpe: sd > 0 ? mean / sd * Math.sqrt(ppy) : 0, sortino: dsd > 0 ? mean / dsd * Math.sqrt(ppy) : 0, calmar: mdd < 0 ? cagr / -mdd : 0,
+      vol: sd * Math.sqrt(ppy), n: N, winRate: N ? nw / N : 0, pf: gl > 0 ? gw / gl : gw > 0 ? Infinity : 0,
+      avgWin: nw ? rw / nw : 0, avgLoss: N - nw ? rl / (N - nw) : 0, expect: N ? (gw - gl) / N : 0,
+      best: N ? best : 0, worst: N ? worst : 0, avgBars: N ? sumBars / N : 0, avgR: rn ? rs / rn : null,
+      mcl, exposure: ex / n, longest, years, end, fees,
+    };
+  }
+
+  return { ta, resample, baseStepMs, parseParams, normalize, run, metrics, sideOf };
+});
