@@ -14,6 +14,10 @@ create table if not exists public.bb_items (
 
 alter table public.bb_items enable row level security;
 
+-- New projects do not open new tables to signed-in users on their own.
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on table public.bb_items to authenticated;
+
 drop policy if exists "own rows" on public.bb_items;
 create policy "own rows" on public.bb_items
   for all to authenticated

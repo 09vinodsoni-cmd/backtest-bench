@@ -138,8 +138,9 @@ details.sec>.body{display:flex;flex-direction:column;gap:10px;padding-top:8px}
           <div class="field"><label class="lbl" for="m-feeOut">Exit fee %</label><input type="number" id="m-feeOut" placeholder="same as entry" step="0.001" min="0"></div>
           <div class="field"><label class="lbl" for="m-gst">Tax on fees %</label><input type="number" id="m-gst" placeholder="0 (GST 18)" step="1" min="0"></div>
           <div class="field"><label class="lbl" for="m-slip">Slippage %</label><input type="number" id="m-slip" placeholder="0" step="0.01" min="0"></div>
+          <div class="field"><label class="lbl" for="m-funding">Funding % per 8h</label><input type="number" id="m-funding" placeholder="0 (perpetuals ≈ 0.01)" step="0.001"></div>
         </div>
-        <p class="note">Slippage applies to market and stop fills, including stop losses. Limit and touch entries and targets fill at their price.</p>
+        <p class="note">Slippage applies to market and stop fills, including stop losses. Limit and touch entries and targets fill at their price. Funding is charged on the open position value every candle: longs pay, shorts receive.</p>
       </div></details>
 
       <details class="sec" open><summary>Position size <span class="sum" id="sum-size"></span></summary><div class="body">
@@ -270,8 +271,9 @@ details.sec>.body{display:flex;flex-direction:column;gap:10px;padding-top:8px}
         <li>optional sizing the strategy wants: <code>qty</code>, <code>size</code> (% equity) or <code>risk</code> (% equity lost at the stop)</li>
       </ul>
       <p>An order that can fill at candle <code>from</code> may only use data up to that candle's open. Exits: <code>{at, side, tag}</code> closes matching positions at the open of candle <code>at</code>.</p>
-      <p><b>3. Your own trades.</b> <code>return { trades: [{side, entryIndex, entryPrice, exitIndex, exitPrice, qty}] }</code>. Trade management is then skipped; only fees and slippage are added.</p>
-      <p><b>Settings you can change before each run:</b> add lines like <code>// @param SL_BUFFER = 2  points</code>. They show up on the Backtest tab and arrive in <code>params.SL_BUFFER</code>.</p>
+      <p><b>3. A target position.</b> <code>return { target }</code>: an array as long as <code>bars</code> with the position you want as a share of equity (1 = 100% long, 0.5 = 50% long, 0 = flat, -0.25 = 25% short). When it changes at candle i, only the difference is bought or sold at the open of candle i+1. Size, stop, target, trailing and partial settings are not used; fees, slippage and funding are.</p>
+      <p><b>4. Your own trades.</b> <code>return { trades: [{side, entryIndex, entryPrice, exitIndex, exitPrice, qty}] }</code>. Trade management is then skipped; only fees and slippage are added.</p>
+      <p><b>Settings you can change before each run:</b> add lines like <code>// @param SL_BUFFER = 2  points</code>. They show up on the Backtest tab and arrive in <code>params.SL_BUFFER</code>. A line <code>// @timeframe 240</code> picks that strategy timeframe (in minutes) when you choose the strategy.</p>
       <p><b>Indicators in <code>ta</code>:</b> sma, ema, wma, rsi, roc, stdev, bb(arr,n,k), macd(arr,f,s,sig), atr(bars,n), highest, lowest, crossAbove(a,b,i), crossBelow(a,b,i), cpr(high,low,close).</p>
     </details>
   </div>

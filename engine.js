@@ -81,6 +81,11 @@
   function normalize(out, n) {
     if (out && !Array.isArray(out) && !ArrayBuffer.isView(out) && typeof out === "object") {
       if (Array.isArray(out.trades)) return { mode: "trades", trades: out.trades, orders: [], exits: [] };
+      if (Array.isArray(out.target) || ArrayBuffer.isView(out.target)) {
+        if (out.target.length !== n) throw new Error(`target has ${out.target.length} values but there are ${n} bars.`);
+        const target = Array.from(out.target, (v, i) => { const x = v == null || v === "" ? 0 : +v; if (!Number.isFinite(x)) throw new Error(`target[${i}] is not a number.`); return x; });
+        return { mode: "target", target, orders: [], exits: [] };
+      }
       if (Array.isArray(out.orders) || Array.isArray(out.exits)) {
         const orders = (out.orders || []).map((o, k) => normOrder(o, k, n));
         const exits = (out.exits || []).map((e, k) => {
@@ -161,6 +166,7 @@
     c.minQty = fin(c.minQty);
     c.tick = fin(c.tick);
     c.qtyRound = c.qtyRound || "down";
+    c.funding = fin(c.funding) ?? 0; // % per 8 hours on position value; longs pay, shorts receive
     return c;
   }
 
@@ -178,6 +184,7 @@
   function run(base, sb, norm, cfgIn) {
     const cfg = defaults(cfgIn);
     if (norm.mode === "trades") return runTradeList(base, sb, norm.trades, cfg);
+    if (norm.mode === "target") return runTarget(base, sb, norm.target, cfg);
 
     const n = base.length;
     const slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
@@ -197,6 +204,7 @@
     const exitsAt = new Map();
     for (const e of norm.exits) { const j = sb[e.at].i0; if (!exitsAt.has(j)) exitsAt.set(j, []); exitsAt.get(j).push(e); }
 
+    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(base) / 288e5 : 0;
     let cash = cfg.capital, lastEq = cfg.capital, ptr = 0, nextId = 1;
     let active = [], open = [];
     const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
@@ -402,7 +410,8 @@
         active = active.filter(o => o.f1 > j);
         diag.expired += before - active.length;
       }
-      // 4. equity at close
+      // 4. funding, then equity at close
+      if (fundK && open.length) for (const p of open) { const f = p.side * p.qty * b.close * fundK; cash -= f; p.fees += f; }
       let u = 0;
       for (const p of open) u += p.side * p.qty * (b.close - p.entry);
       if (open.length) inPos[j] = 1;
@@ -412,6 +421,71 @@
     for (const p of open) exitPart(p, p.qty, base[n - 1].close, n - 1, "End of data");
     eq[n - 1] = cash;
     trades.sort((a, b) => a.ei - b.ei || a.id - b.id);
+    return { eq, trades, inPos, diag, cfg };
+  }
+
+  /* Target exposure: strategy gives the wanted position as a share of equity on every candle
+     (1 = 100% long, 0.5 = 50% long, 0 = flat, -0.25 = 25% short). A change at candle i is traded at
+     the open of candle i+1, buying or selling only the difference. */
+  function runTarget(base, sb, target, cfg) {
+    const n = base.length, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
+    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(base) / 288e5 : 0;
+    const qDec = cfg.qtyStep ? decimalsOf(cfg.qtyStep) : null;
+    const roundQty = q => { if (!cfg.qtyStep) return q; const k = Math.abs(q) / cfg.qtyStep; const s = cfg.qtyRound === "nearest" ? Math.round(k + 1e-9) : Math.floor(k + 1e-9); return Math.sign(q) * +(s * cfg.qtyStep).toFixed(qDec); };
+    const at = new Map();
+    for (let i = 0; i < sb.length; i++) {
+      const prev = i ? target[i - 1] : 0;
+      if (target[i] !== prev && i + 1 < sb.length) at.set(sb[i + 1].i0, target[i]);
+    }
+    let cash = cfg.capital, qty = 0, avg = 0, cur = null, nextId = 1, orders = 0;
+    const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
+    const diag = { orders: 0, target: true };
+    const finish = j => {
+      const exitVal = cur.exits.reduce((a, x) => a + x.qty * x.price, 0), exitQty = cur.exits.reduce((a, x) => a + x.qty, 0);
+      const last = cur.exits[cur.exits.length - 1];
+      trades.push({ id: cur.id, dir: cur.dir, tag: cur.adds > 1 ? `${cur.adds} buys` : "", ei: cur.ei, xi: last.j, entry: cur.costQty ? cur.cost / cur.costQty : avg, exit: exitQty ? exitVal / exitQty : 0,
+        qty: cur.maxQty, sl: null, tp: null, exits: cur.exits, pnl: cur.gross - cur.fees, gross: cur.gross, fees: cur.fees,
+        ret: (cur.gross - cur.fees) / (cur.maxQty * (cur.cost / cur.costQty)), r: null, bars: last.j - cur.ei, reason: last.reason, mfe: 0, mae: 0 });
+      cur = null;
+    };
+    const reduce = (q, px, j, reason) => { // q > 0, closes q of the open side
+      const s = Math.sign(qty), g = s * q * (px - avg), fee = q * px * feeOut;
+      cash += g - fee; cur.gross += g; cur.fees += fee; cur.exits.push({ j, price: px, qty: q, reason });
+      qty = +(qty - s * q).toFixed(12); if (Math.abs(qty) < 1e-12) { qty = 0; finish(j); }
+    };
+    const add = (q, s, px, j) => { // q > 0 in direction s
+      const fee = q * px * feeIn; cash -= fee;
+      if (!cur) cur = { id: nextId++, dir: s, ei: j, exits: [], gross: 0, fees: 0, maxQty: 0, cost: 0, costQty: 0, adds: 0 };
+      cur.fees += fee; cur.adds++; cur.cost += q * px; cur.costQty += q;
+      avg = (avg * Math.abs(qty) + px * q) / (Math.abs(qty) + q); qty = +(qty + s * q).toFixed(12);
+      cur.maxQty = Math.max(cur.maxQty, Math.abs(qty));
+    };
+    for (let j = 0; j < n; j++) {
+      const b = base[j];
+      if (at.has(j)) {
+        const w = at.get(j), eqOpen = cash + qty * (b.open - avg);
+        let want = roundQty(w * Math.max(eqOpen, 0) / b.open);
+        if (cfg.direction === "long" && want < 0) want = 0;
+        if (cfg.direction === "short" && want > 0) want = 0;
+        const diff = +(want - qty).toFixed(12);
+        if (diff !== 0) {
+          orders++;
+          const px = b.open * (1 + Math.sign(diff) * slip);
+          if (qty !== 0 && Math.sign(diff) !== Math.sign(qty)) {
+            const red = Math.min(Math.abs(diff), Math.abs(qty));
+            reduce(red, px, j, red === Math.abs(qty) ? (Math.abs(diff) > red ? "Flip" : "Close") : "Reduce");
+            const rest = Math.abs(diff) - red;
+            if (rest > 1e-12) add(rest, Math.sign(diff), px, j);
+          } else add(Math.abs(diff), Math.sign(diff), px, j);
+        }
+      }
+      if (fundK && qty !== 0) { const f = qty * b.close * fundK; cash -= f; if (cur) cur.fees += f; }
+      if (qty !== 0) inPos[j] = 1;
+      eq[j] = cash + qty * (b.close - avg);
+    }
+    if (qty !== 0) reduce(Math.abs(qty), base[n - 1].close, n - 1, "End of data");
+    eq[n - 1] = cash;
+    diag.orders = orders;
     return { eq, trades, inPos, diag, cfg };
   }
 

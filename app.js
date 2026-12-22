@@ -249,7 +249,7 @@
   /* ------------------------------------------------------------------ */
   /* BACKTEST FORM                                                        */
   /* ------------------------------------------------------------------ */
-  const MFIELDS = ["b-ds", "b-from", "b-to", "b-tf", "b-st", "m-capital", "m-cur", "m-feeIn", "m-feeOut", "m-gst", "m-slip", "m-sizeMode", "m-sizeVal", "m-slMode", "m-slVal", "m-tpMode", "m-tpVal", "m-dir", "m-maxOpen", "m-maxBars", "m-qtyRound", "m-qtyStep", "m-minQty", "m-tick"];
+  const MFIELDS = ["b-ds", "b-from", "b-to", "b-tf", "b-st", "m-capital", "m-cur", "m-feeIn", "m-feeOut", "m-gst", "m-slip", "m-funding", "m-sizeMode", "m-sizeVal", "m-slMode", "m-slVal", "m-tpMode", "m-tpVal", "m-dir", "m-maxOpen", "m-maxBars", "m-qtyRound", "m-qtyStep", "m-minQty", "m-tick"];
   const PRESET_FIELDS = MFIELDS.filter(f => f.startsWith("m-"));
   let trailRules = [], partRules = [], paramVals = {};
 
@@ -279,7 +279,13 @@
     summarize();
   }
   $("#b-ds").addEventListener("change", () => { onDatasetChange(false); saveForm(); });
-  $("#b-st").addEventListener("change", () => { renderParams(); saveForm(); });
+  $("#b-st").addEventListener("change", () => {
+    renderParams();
+    const it = state.strategies.find(x => x.id === $("#b-st").value);
+    const m = it && /^\s*\/\/\s*@timeframe\s+(\d+)/m.exec(it.data.code || "");
+    if (m && [...$("#b-tf").options].some(o => o.value === m[1])) { $("#b-tf").value = m[1]; setStatus(`Strategy timeframe set to ${$("#b-tf").selectedOptions[0].textContent}, as the strategy asks.`); }
+    saveForm();
+  });
 
   function renderParams() {
     const it = state.strategies.find(x => x.id === $("#b-st").value);
@@ -393,7 +399,7 @@
     const feeIn = num("m-feeIn"), feeOut = num("m-feeOut");
     return {
       capital: num("m-capital") ?? 100000,
-      feeIn: (feeIn ?? 0) * gst, feeOut: (feeOut ?? feeIn ?? 0) * gst, slip: num("m-slip") ?? 0,
+      feeIn: (feeIn ?? 0) * gst, feeOut: (feeOut ?? feeIn ?? 0) * gst, slip: num("m-slip") ?? 0, funding: num("m-funding") ?? 0,
       size: { mode: $("#m-sizeMode").value, value: num("m-sizeVal") },
       sl: { mode: $("#m-slMode").value, value: num("m-slVal") },
       tp: { mode: $("#m-tpMode").value, value: num("m-tpVal") },
@@ -443,6 +449,7 @@
       if (dg.skippedDirection) notes.push(`${dg.skippedDirection} skipped by the long/short filter`);
       if (dg.badStop) notes.push(`${dg.badStop} had the stop on the wrong side of the entry`);
       if (norm.mode === "trades") notes.push("the strategy manages its own trades, so trade management was not applied");
+      if (norm.mode === "target") notes.push(`${dg.orders.toLocaleString("en-IN")} orders following the strategy's target position; size, stop, target, trailing and partial settings are not used`);
       const blown = m.eq.findIndex(v => v <= 0);
       if (blown >= 0) notes.push(`equity fell to zero on ${fmtDate(base[blown].t).slice(0, 10)}: the capital is too small for these settings, so % figures after that are not meaningful`);
       setStatus(`Done in ${ms} ms · ${base.length.toLocaleString("en-IN")} candles${sb.length !== base.length ? `, strategy on ${sb.length.toLocaleString("en-IN")}` : ""} · ${fmtDate(base[0].t)} → ${fmtDate(base[base.length - 1].t)}${notes.length ? " · " + notes.join(" · ") : ""}`, notes.length ? "warn" : "");
@@ -525,7 +532,7 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
 
   function exitText(t) {
     const q0 = t.qty;
-    return t.exits.map(x => `${t.exits.length > 1 ? Math.round(x.qty / q0 * 100) + "% " : ""}${x.reason} @ ${px(x.price)}`).join(" · ");
+    return t.exits.map(x => `${t.exits.length > 1 ? (/buys$/.test(t.tag || "") ? qtyFmt(x.qty) + " " : Math.round(x.qty / q0 * 100) + "% ") : ""}${x.reason} @ ${px(x.price)}`).join(" · ");
   }
   function renderTrades() {
     const R = state.res, T = R.trades, b = R.bars;
@@ -656,6 +663,7 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
   /* ------------------------------------------------------------------ */
   /* first run: example strategies                                       */
   /* ------------------------------------------------------------------ */
+  const F1_FILE = "f1-votes.js";
   const TEMPLATE = `// Describe the idea here.
 // @param FAST = 20  fast EMA length
 // @param SLOW = 50  slow EMA length
@@ -673,6 +681,16 @@ return bars.map((b, i) => {
 });
 `;
   async function seed() {
+    if (!(await S.kv("seededF1"))) {
+      try {
+        const r = await fetch(F1_FILE);
+        if (r.ok) {
+          await S.save("strategy", S.uid(), { name: "F1 votes (4H)", code: await r.text() });
+          await S.save("preset", S.uid(), { name: "F1 Binance perp", fields: { "m-capital": "5000", "m-cur": "$", "m-feeIn": "0.05", "m-feeOut": "0.05", "m-gst": "", "m-slip": "0.02", "m-funding": "0.01", "m-sizeMode": "strategy", "m-sizeVal": "", "m-slMode": "strategy", "m-slVal": "", "m-tpMode": "strategy", "m-tpVal": "", "m-dir": "both", "m-maxOpen": "", "m-maxBars": "", "m-qtyRound": "down", "m-qtyStep": "", "m-minQty": "", "m-tick": "" }, trail: [], parts: [] });
+          await S.kv("seededF1", true);
+        }
+      } catch (e) { /* offline: try next time */ }
+    }
     if (await S.kv("seeded")) return;
     const add = async (file, name) => { try { const r = await fetch(file); if (r.ok) await S.save("strategy", S.uid(), { name, code: await r.text() }); } catch (e) { /* offline first run */ } };
     await add("super-cpr.js", "Super CPR");
