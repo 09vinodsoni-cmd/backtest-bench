@@ -220,6 +220,18 @@ details.sec>.body{display:flex;flex-direction:column;gap:10px;padding-top:8px}
   <div class="list" id="dsList"></div>
   <div class="panel" id="dsForm">
     <h2 id="dsFormTitle">Add data</h2>
+    <div id="bnBox" style="display:flex;flex-direction:column;gap:10px">
+      <h3 style="font-size:15px;font-weight:600">Download from Binance</h3>
+      <div class="fields">
+        <div class="field"><label class="lbl" for="bn-market">Market</label><select id="bn-market"><option value="spot">Spot</option><option value="futures">USDT-M futures (perpetual)</option></select></div>
+        <div class="field"><label class="lbl" for="bn-symbol">Symbol</label><input type="text" id="bn-symbol" placeholder="BTCUSDT" autocapitalize="characters" autocomplete="off" spellcheck="false"></div>
+        <div class="field"><label class="lbl" for="bn-interval">Candles</label><select id="bn-interval"><option value="1m">1 min</option><option value="3m">3 min</option><option value="5m">5 min</option><option value="15m" selected>15 min</option><option value="30m">30 min</option><option value="1h">1 hour</option><option value="2h">2 hours</option><option value="4h">4 hours</option><option value="1d">1 day</option></select></div>
+        <div class="field"><label class="lbl" for="bn-from">From</label><input type="date" id="bn-from" value="2020-01-01"></div>
+      </div>
+      <div class="row"><button class="btn primary" id="bnGo" type="button">Download</button><button class="btn" id="bnStop" type="button" hidden>Stop</button></div>
+      <p class="note" id="bnMsg">Downloads straight from Binance in this browser and keeps going up to the last closed candle. 15-minute candles since 2020 take about a minute.</p>
+      <h3 style="font-size:15px;font-weight:600;margin-top:6px">Or upload files</h3>
+    </div>
     <div class="drop" id="dsDrop" tabindex="0" role="button" aria-label="Choose CSV or ZIP files">
       <b>Choose files</b> or drop them here<br><span class="note">CSV or ZIP, many at once. Binance monthly ZIPs work as they are.</span>
     </div>

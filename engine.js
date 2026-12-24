@@ -464,7 +464,7 @@
       const b = base[j];
       if (at.has(j)) {
         const w = at.get(j), eqOpen = cash + qty * (b.open - avg);
-        let want = roundQty(w * Math.max(eqOpen, 0) / b.open);
+        let want = roundQty(w * (cfg.compound === false ? cfg.capital : Math.max(eqOpen, 0)) / b.open);
         if (cfg.direction === "long" && want < 0) want = 0;
         if (cfg.direction === "short" && want > 0) want = 0;
         const diff = +(want - qty).toFixed(12);
