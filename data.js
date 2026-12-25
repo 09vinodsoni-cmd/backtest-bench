@@ -122,7 +122,8 @@
 
   function stepMs(bars) {
     const d = [];
-    for (let i = 1; i < Math.min(bars.length, 500); i++) d.push(bars[i].t - bars[i - 1].t);
+    if (bars && bars.t && bars.n != null) { for (let i = 1; i < Math.min(bars.n, 500); i++) d.push(bars.t[i] - bars.t[i - 1]); }
+    else for (let i = 1; i < Math.min(bars.length, 500); i++) d.push(bars[i].t - bars[i - 1].t);
     d.sort((a, b) => a - b);
     return d.length ? d[Math.floor(d.length / 2)] : 0;
   }
@@ -161,5 +162,47 @@
     return out;
   }
 
-  return { parseText, parseFiles, clean, merge, gaps, stepMs, tfLabel, encode, decode, parseDate };
+  /* ------------------------------------------------------------------ */
+  /* Columns: candles as typed arrays (about 5x less memory than objects) */
+  /* ------------------------------------------------------------------ */
+  function emptyCols(n) { return { n, t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n) }; }
+  function toCols(rows) { const B = emptyCols(rows.length); rows.forEach((r, i) => { B.t[i] = r.t; B.o[i] = r.open; B.h[i] = r.high; B.l[i] = r.low; B.c[i] = r.close; B.v[i] = r.volume; }); return B; }
+  function sliceCols(B, a, b) { return { n: b - a, t: B.t.subarray(a, b), o: B.o.subarray(a, b), h: B.h.subarray(a, b), l: B.l.subarray(a, b), c: B.c.subarray(a, b), v: B.v.subarray(a, b) }; }
+  function concatCols(list) {
+    if (list.length === 1) return list[0];
+    const n = list.reduce((a, x) => a + x.n, 0), B = emptyCols(n);
+    let k = 0;
+    for (const x of list) { for (const f of ["t", "o", "h", "l", "c", "v"]) B[f].set(x[f], k); k += x.n; }
+    return B;
+  }
+  const row = (B, j) => ({ t: B.t[j], open: B.o[j], high: B.h[j], low: B.l[j], close: B.c[j], volume: B.v[j] });
+  /** first index with t >= x */
+  function lowerBound(T, x) { let lo = 0, hi = T.length; while (lo < hi) { const m = (lo + hi) >> 1; if (T[m] < x) lo = m + 1; else hi = m; } return lo; }
+  function decodeCols(u8) {
+    const text = fflate.strFromU8(fflate.gunzipSync(u8));
+    if (!text.startsWith("BB1")) throw new Error("Unknown data format.");
+    let n = 0; for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+    const B = emptyCols(n);
+    let pos = text.indexOf("\n") + 1, s = 0, j = 0;
+    while (pos > 0 && pos < text.length && j < n) {
+      let end = text.indexOf("\n", pos); if (end < 0) end = text.length;
+      const p = text.slice(pos, end).split(",");
+      s += +p[0]; B.t[j] = s * 1000; B.o[j] = +p[1]; B.h[j] = +p[2]; B.l[j] = +p[3]; B.c[j] = +p[4]; B.v[j] = +p[5];
+      j++; pos = end + 1;
+    }
+    return j === n ? B : sliceCols(B, 0, j);
+  }
+
+  /* months: data is kept as one compressed file per calendar month (UTC of the stored time) */
+  const monthKey = t => { const d = new Date(t); return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0"); };
+  const monthStart = k => Date.UTC(+k.slice(0, 4), +k.slice(5, 7) - 1, 1);
+  const monthEnd = k => { const y = +k.slice(0, 4), m = +k.slice(5, 7); return Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1) - 1; };
+  function splitByMonth(rows) {
+    const out = new Map();
+    for (const r of rows) { const k = monthKey(r.t); let a = out.get(k); if (!a) out.set(k, (a = [])); a.push(r); }
+    return out;
+  }
+
+  return { parseText, parseFiles, clean, merge, gaps, stepMs, tfLabel, encode, decode, parseDate,
+    emptyCols, toCols, sliceCols, concatCols, row, lowerBound, decodeCols, monthKey, monthStart, monthEnd, splitByMonth };
 });

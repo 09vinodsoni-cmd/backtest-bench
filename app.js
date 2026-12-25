@@ -75,9 +75,9 @@
       return `<article class="card" data-id="${esc(x.id)}">
         <div class="row" style="justify-content:space-between"><h3>${esc(d.name)}</h3><span class="muted mono" style="font-size:12px">${esc(d.tf || "")}</span></div>
         <div class="meta"><span><b>${(d.rows || 0).toLocaleString("en-IN")}</b> candles</span><span>${esc(d.first ? isoDay(d.first) : "")} → ${esc(d.last ? isoDay(d.last) : "")}</span><span>${esc(d.size ? bytes(d.size) : "")}</span>
-          ${d.symbol ? `<span>${esc(d.symbol)}</span>` : ""}${d.currency ? `<span>${esc(d.currency === "-" ? "no currency" : d.currency)}</span>` : ""}${d.qtyStep ? `<span>qty step ${esc(d.qtyStep)}</span>` : ""}${d.tick ? `<span>tick ${esc(d.tick)}</span>` : ""}</div>
+          ${d.symbol ? `<span>${esc(d.symbol)}</span>` : ""}${d.currency ? `<span>${esc(d.currency === "-" ? "no currency" : d.currency)}</span>` : ""}${d.qtyStep ? `<span>qty step ${esc(d.qtyStep)}</span>` : ""}${d.tick ? `<span>tick ${esc(d.tick)}</span>` : ""}<span>${d.storage === "online" ? "☁ online only" : "on this device"}</span></div>
         ${d.gapNote ? `<p class="note">${esc(d.gapNote)}</p>` : ""}${d.notes ? `<p class="note">${esc(d.notes)}</p>` : ""}
-        <div class="row">${bnSourceOf(d) ? `<button class="btn small" data-act="bnupdate">Update from Binance</button>` : ""}<button class="btn small" data-act="append">Add data</button><button class="btn small" data-act="edit">Edit details</button><button class="btn small danger" data-act="del">Delete</button></div>
+        <div class="row">${bnSourceOf(d) ? `<button class="btn small" data-act="bnupdate">Update from Binance</button>` : ""}<button class="btn small" data-act="append">Add data</button><button class="btn small" data-act="edit">Edit details</button>${d.storage === "online" ? `<button class="btn small" data-act="keepdev">Keep on this device too</button>` : (S.sync.status.state === "ready" ? `<button class="btn small" data-act="online">Keep online only</button>` : "")}<button class="btn small danger" data-act="del">Delete</button></div>
         <p class="note" data-msg${state.dsMsg && state.dsMsg.id === x.id ? "" : " hidden"}>${state.dsMsg && state.dsMsg.id === x.id ? esc(state.dsMsg.text) : ""}</p>
         <div class="confirm" data-confirm hidden><span>Delete this data on every device?</span><button class="btn small danger" data-act="delyes">Delete</button><button class="btn small" data-act="delno">Keep</button></div>
       </article>`;
@@ -93,6 +93,11 @@
     if (act === "delyes") { await S.remove("dataset", id); }
     if (act === "edit" || act === "append") openDsForm(it, act);
     if (act === "bnupdate") bnUpdate(it, card, b);
+    if (act === "online" || act === "keepdev") {
+      const out = card.querySelector("[data-msg]"); out.hidden = false; b.disabled = true;
+      try { await S.setStorage(id, act === "online" ? "online" : "device", t => (out.textContent = t)); state.dsMsg = { id, text: act === "online" ? "Now kept online only. The copy on this device was removed." : "A copy is now kept on this device too." }; renderDatasets(); }
+      catch (e) { out.textContent = e.message; b.disabled = false; }
+    }
   });
 
   function openDsForm(it, mode) {
@@ -103,6 +108,7 @@
     const d = it ? it.data : {};
     $("#ds-name").value = d.name || ""; $("#ds-symbol").value = d.symbol || ""; $("#ds-cur").value = d.currency || "$";
     $("#ds-qtyStep").value = d.qtyStep ?? ""; $("#ds-minQty").value = d.minQty ?? ""; $("#ds-tick").value = d.tick ?? ""; $("#ds-tz").value = d.tz || "utc"; $("#ds-notes").value = d.notes || "";
+    $("#ds-store").value = d.storage || (S.sync.status.state === "ready" ? "online" : "device");
     $("#dsReport").hidden = true; $("#dsErr").hidden = true;
     $("#dsSave").disabled = mode !== "edit"; $("#dsSave").textContent = mode === "edit" ? "Save details" : mode === "append" ? "Add to data" : "Save data";
     $("#dsCancel").hidden = !it;
@@ -127,12 +133,18 @@
       for (const f of files) list.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
       const { rows, report } = D.parseFiles(list);
       if (!rows.length) throw new Error(report.errors.join("\n") || "No price rows were found. The files need a date column and a close column, or Binance kline format.");
-      let bars, info = [];
+      let bars, info = [], months = null;
       if (state.appendTo) {
-        const old = await S.bars(state.appendTo);
-        const m = D.merge(old || [], D.clean(rows).bars);
-        bars = m.bars;
-        info.push(`<b>${m.added.toLocaleString("en-IN")}</b> new candles added, ${m.replaced.toLocaleString("en-IN")} already there were replaced.`);
+        const cur = await S.item("dataset", state.appendTo);
+        const inc = D.splitByMonth(D.clean(rows).bars);
+        months = new Map(); let added = 0, replaced = 0, k = 0;
+        for (const [m, list] of inc) {
+          rep.textContent = `Merging ${m} (${++k} of ${inc.size})…`;
+          const old = cur.data.chunks && cur.data.chunks[m] ? await S.monthRows(state.appendTo, m) : [];
+          const r = D.merge(old, list); months.set(m, r.bars); added += r.added; replaced += r.replaced;
+        }
+        bars = [].concat(...months.values()).sort((a, b) => a.t - b.t);
+        info.push(`<b>${added.toLocaleString("en-IN")}</b> new candles will be added, ${replaced.toLocaleString("en-IN")} already there will be replaced by the new file.`);
       } else {
         const c = D.clean(rows); bars = c.bars;
         info.push(`<b>${bars.length.toLocaleString("en-IN")}</b> candles from ${report.csv} CSV file${report.csv === 1 ? "" : "s"}${c.dups ? `, ${c.dups.toLocaleString("en-IN")} duplicates removed` : ""}.`);
@@ -145,7 +157,7 @@
       if (gapNote) info.push(gapNote);
       if (report.errors.length) info.push(`<span class="warn">${esc(report.errors.slice(0, 3).join(" "))}</span>`);
       rep.innerHTML = info.map(x => `<div>${x}</div>`).join("");
-      state.pending = { bars, tf, gapNote };
+      state.pending = { months: months || D.splitByMonth(bars), tf, gapNote, rows: bars.length };
       if (!$("#ds-name").value) {
         const fname = files[0].name.replace(/^[0-9a-f]{8}-/i, "");
         const m = fname.match(/([A-Z]{2,12}(?:USDT|USDC|BUSD|USD|INR|BTC))[-_ ]?(\d+[mhdw])?/i) || fname.match(/^([A-Z][A-Z0-9&]{1,15})[-_ ]?(\d+[mhdw])?/i);
@@ -166,18 +178,25 @@
         name: $("#ds-name").value.trim() || "Untitled data", symbol: $("#ds-symbol").value.trim(), currency: $("#ds-cur").value,
         qtyStep: num("ds-qtyStep") ?? null, minQty: num("ds-minQty") ?? null, tick: num("ds-tick") ?? null, tz: $("#ds-tz").value, notes: $("#ds-notes").value.trim(),
       });
+      const wantOnline = $("#ds-store").value === "online";
+      if (wantOnline && !(await S.sync.user())) throw new Error("Online-only data needs sync. Sign in under Sync & backup first, or choose \"On this device too\".");
+      if (!old || state.pending) d.storage = wantOnline ? "online" : "device";
       if (state.pending) {
-        const enc = D.encode(state.pending.bars);
-        await S.saveBlob(id, enc); S.cacheBars(id, state.pending.bars);
-        if (state.pending.source) d.source = state.pending.source;
-        Object.assign(d, { rows: state.pending.bars.length, first: state.pending.bars[0].t, last: state.pending.bars[state.pending.bars.length - 1].t, tf: state.pending.tf, size: enc.length, gapNote: state.pending.gapNote, blobRev: S.uid() });
+        $("#dsErr").hidden = true; btn.textContent = "Saving…";
+        if (old && !old.data.chunks) await S.migrate(old);
+        Object.assign(d, { tf: state.pending.tf, gapNote: state.pending.gapNote });
+        delete d.blobRev;
+        await S.saveMonths(id, d, state.pending.months);
       } else if (!old) throw new Error("Choose files first.");
-      await S.save("dataset", id, d);
+      else {
+        await S.save("dataset", id, d);
+        if (old.data.storage !== $("#ds-store").value) await S.setStorage(id, $("#ds-store").value).catch(e => { throw e; });
+      }
       openDsForm(null);
       setStatus(`Saved ${d.name}.`);
       if (!$("#b-ds").value) { $("#b-ds").value = id; onDatasetChange(); }
     } catch (e) { $("#dsErr").textContent = /quota|space/i.test(e.message) ? "This device is out of storage space for the data. Free some space or remove old data." : e.message; $("#dsErr").hidden = false; }
-    btn.disabled = false;
+    btn.disabled = false; btn.textContent = state.editing ? "Save details" : "Save data";
   });
 
   /* ------------------------------------------------------------------ */
@@ -212,22 +231,29 @@
     throw new Error(`Could not reach Binance from this browser${lastErr ? ` (${lastErr.message})` : ""}. The network or region may block it. Upload Binance's monthly ZIP files instead.`);
   }
 
-  async function bnKlines(src, fromMs, onProgress) {
-    const step = IV[src.interval], limit = src.market === "futures" ? 1500 : 1000, now = Date.now(), rows = [];
-    let start = fromMs;
+  /** Page through Binance klines from fromMs; hands over each finished calendar month. */
+  async function bnStream(src, fromMs, onMonth, onProgress) {
+    const step = IV[src.interval], limit = src.market === "futures" ? 1500 : 1000, now = Date.now();
+    let start = fromMs, cur = null, buf = [], total = 0;
     bnStop = false;
     while (start < now) {
-      if (bnStop) throw new Error("Download stopped. Nothing was saved.");
+      if (bnStop) break;
       const data = await bnGet(src.market, `/klines?symbol=${encodeURIComponent(src.symbol)}&interval=${src.interval}&startTime=${start}&limit=${limit}`, onProgress);
       if (!Array.isArray(data) || !data.length) break;
-      for (const k of data) if (k[6] < now) rows.push({ t: k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] });
+      for (const k of data) {
+        if (k[6] >= now) continue;
+        const r = { t: k[0], open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] }, m = D.monthKey(r.t);
+        if (m !== cur) { if (buf.length) await onMonth(cur, buf); cur = m; buf = []; }
+        buf.push(r); total++;
+      }
       const last = data[data.length - 1][0];
-      onProgress(`Downloaded ${rows.length.toLocaleString("en-IN")} candles, up to ${isoDay(last)} (${Math.max(0, Math.min(100, Math.round((last - fromMs) / Math.max(1, now - fromMs) * 100)))}%)`);
+      onProgress(`Downloaded ${total.toLocaleString("en-IN")} candles, up to ${isoDay(last)} (${Math.max(0, Math.min(100, Math.round((last - fromMs) / Math.max(1, now - fromMs) * 100)))}%)`);
       if (last < start || data.length < limit) break;
       start = last + step;
       await sleep(120);
     }
-    return rows;
+    if (buf.length) await onMonth(cur, buf);
+    return { total, stopped: bnStop };
   }
 
   async function bnFilters(src) {
@@ -249,25 +275,33 @@
     $("#dsErr").hidden = true;
     if (!src.symbol) { $("#bn-symbol").focus(); msg.textContent = "Type a symbol, for example BTCUSDT."; return; }
     const from = Date.parse(($("#bn-from").value || "2020-01-01") + "T00:00:00Z");
+    const online = $("#ds-store").value === "online";
+    if (online && !(await S.sync.user())) { $("#dsErr").textContent = "Online-only data needs sync. Sign in under Sync & backup first, or set \"Keep data\" to \"On this device too\"."; $("#dsErr").hidden = false; return; }
     const expected = (Date.now() - from) / IV[src.interval];
-    if (expected > 1.2e6) { msg.textContent = `That is about ${Math.round(expected / 1e5) / 10} million candles, too many to keep on a phone. Pick a later start date or bigger candles.`; return; }
     go.disabled = true; stop.hidden = false; msg.textContent = "Connecting to Binance…";
+    const id = S.uid();
+    let data = null, saved = 0, lastT = null, missing = 0, gaps = 0;
     try {
-      const [rows, filt] = await Promise.all([bnKlines(src, from, t => (msg.textContent = t)), bnFilters(src)]);
-      if (rows.length < 30) throw new Error(rows.length ? `Only ${rows.length} candles came back. A backtest needs at least 30.` : "Binance returned no candles for this symbol and date.");
-      const { bars } = D.clean(rows);
-      const tf = D.tfLabel(D.stepMs(bars)), g = D.gaps(bars);
-      const gapNote = g ? (g.count ? `${g.missing.toLocaleString("en-IN")} missing candles in ${g.count} gaps (largest: ${g.largest.map(x => `${isoDay(x.from)} ${x.missing}`).join(", ")}).` : "No missing candles.") : "";
-      state.pending = { bars, tf, gapNote, source: src };
-      $("#ds-name").value = `${src.symbol} ${src.interval}${src.market === "futures" ? " perp" : ""}`;
-      $("#ds-symbol").value = src.symbol; $("#ds-cur").value = /USD|USDT|USDC|FDUSD|BUSD$/.test(src.symbol) ? "$" : "-"; $("#ds-tz").value = "utc";
-      $("#ds-qtyStep").value = filt.qtyStep ?? ""; $("#ds-minQty").value = filt.minQty ?? ""; $("#ds-tick").value = filt.tick ?? "";
-      $("#ds-notes").value = `Binance ${src.market === "futures" ? "USDT-M futures" : "spot"}, downloaded ${new Date().toLocaleDateString()}`;
-      const rep = $("#dsReport"); rep.hidden = false;
-      rep.innerHTML = [`<b>${bars.length.toLocaleString("en-IN")}</b> candles from Binance.`, `${tf} candles, ${isoDay(bars[0].t)} → ${isoDay(bars[bars.length - 1].t)}.`, gapNote].filter(Boolean).map(x => `<div>${x}</div>`).join("");
-      msg.textContent = "Done. Check the details below and press Save data.";
-      $("#dsSave").disabled = false; $("#dsSave").focus();
-    } catch (e) { msg.textContent = ""; $("#dsErr").textContent = e.message; $("#dsErr").hidden = false; }
+      const filt = await bnFilters(src);
+      data = { name: `${src.symbol} ${src.interval}${src.market === "futures" ? " perp" : ""}`, symbol: src.symbol, currency: /(USD|USDT|USDC|FDUSD|BUSD)$/.test(src.symbol) ? "$" : "-",
+        qtyStep: filt.qtyStep ?? null, minQty: filt.minQty ?? null, tick: filt.tick ?? null, tz: "utc", source: src, storage: online ? "online" : "device", tf: D.tfLabel(IV[src.interval]),
+        notes: `Binance ${src.market === "futures" ? "USDT-M futures" : "spot"}, downloaded ${new Date().toLocaleDateString()}` };
+      const step = IV[src.interval];
+      const res = await bnStream(src, from, async (m, rows) => {
+        for (const r of rows) { if (lastT != null && r.t - lastT > step) { gaps++; missing += Math.round((r.t - lastT) / step) - 1; } lastT = r.t; }
+        await S.saveMonths(id, data, new Map([[m, rows]]), { quiet: saved++ % 6 !== 0 });
+      }, t => (msg.textContent = t + (expected > 1.5e6 ? " · large download, keep this screen open" : "")));
+      if (!saved) throw new Error("Binance returned no candles for this symbol and date.");
+      if (src.interval !== "1d") data.gapNote = missing ? `${missing.toLocaleString("en-IN")} missing candles in ${gaps} gaps.` : "No missing candles.";
+      await S.save("dataset", id, data);
+      msg.textContent = `${res.stopped ? "Stopped. Kept" : "Saved"} ${data.name}: ${data.rows.toLocaleString("en-IN")} candles, ${isoDay(data.first)} → ${isoDay(data.last)}${online ? ", online only" : ""}. You can change its details on its card.`;
+      if (!$("#b-ds").value) { $("#b-ds").dataset.want = id; }
+    } catch (e) {
+      msg.textContent = "";
+      $("#dsErr").textContent = e.message + (saved ? ` ${saved} month${saved === 1 ? "" : "s"} already downloaded were kept as "${data.name}".` : "");
+      $("#dsErr").hidden = false;
+      if (saved && data) await S.save("dataset", id, data);
+    }
     go.disabled = false; stop.hidden = true;
   });
 
@@ -276,16 +310,18 @@
     const src = bnSourceOf(it.data);
     btn.disabled = true;
     try {
-      const old = await S.bars(it.id);
-      if (!old) throw new Error("The candles for this data are not on this device yet. Sync first.");
-      const rows = await bnKlines(src, old[old.length - 1].t + IV[src.interval], t => (out.textContent = t));
-      if (!rows.length) { state.dsMsg = { id: it.id, text: "Already up to date." }; out.textContent = state.dsMsg.text; btn.disabled = false; return; }
-      const m = D.merge(old, rows), enc = D.encode(m.bars), g = D.gaps(m.bars);
-      await S.saveBlob(it.id, enc); S.cacheBars(it.id, m.bars);
-      const d = Object.assign({}, it.data, { source: src, rows: m.bars.length, last: m.bars[m.bars.length - 1].t, size: enc.length, blobRev: S.uid(),
-        gapNote: g ? (g.count ? `${g.missing.toLocaleString("en-IN")} missing candles in ${g.count} gaps.` : "No missing candles.") : it.data.gapNote });
-      await S.save("dataset", it.id, d);
-      state.dsMsg = { id: it.id, text: `${m.added.toLocaleString("en-IN")} new candles added. Now up to ${isoDay(d.last)}.` };
+      let cur = it;
+      if (!cur.data.chunks) cur = await S.migrate(cur, t => (out.textContent = t));
+      const data = Object.assign({}, cur.data, { source: src });
+      if (!data.last) throw new Error("This data has no candles yet.");
+      let added = 0;
+      await bnStream(src, data.last + IV[src.interval], async (m, rows) => {
+        const old = data.chunks[m] ? await S.monthRows(it.id, m) : [];
+        const r = D.merge(old, rows); added += r.added;
+        await S.saveMonths(it.id, data, new Map([[m, r.bars]]), { quiet: true });
+      }, t => (out.textContent = t));
+      await S.save("dataset", it.id, data);
+      state.dsMsg = { id: it.id, text: added ? `${added.toLocaleString("en-IN")} new candles added. Now up to ${isoDay(data.last)}.` : "Already up to date." };
       renderDatasets();
     } catch (e) { out.textContent = e.message; btn.disabled = false; }
   }
@@ -326,17 +362,19 @@
     const st = $("#stStatus");
     try {
       const dsId = $("#b-ds").value; if (!dsId) throw new Error("Add data on the Data tab first.");
-      const bars = await S.bars(dsId);
+      const f = $("#b-from").value, t = $("#b-to").value;
+      const bars = await S.load(dsId, f ? Date.parse(f + "T00:00:00Z") : -Infinity, t ? Date.parse(t + "T23:59:59Z") : Infinity, x => (st.textContent = x));
+      if (!bars) throw new Error("No candles in the selected dates.");
       const tf = +$("#b-tf").value || 0;
       const sb = E.resample(bars, tf);
       const code = $("#st-code").value;
       const params = Object.fromEntries(E.parseParams(code).map(p => [p.name, p.value]));
       const t0 = performance.now();
-      const out = compile(code)(sb.map(b => ({ t: b.t, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume })), E.ta, params, ctxFor(dsId, tf));
-      const norm = E.normalize(out, sb.length);
+      const out = compile(code)(E.barsView(sb), E.ta, params, ctxFor(dsId, tf));
+      const norm = E.normalize(out, sb.n);
       const ms = Math.round(performance.now() - t0);
       st.className = "status";
-      st.textContent = norm.mode === "trades" ? `Works: ${norm.trades.length.toLocaleString("en-IN")} trades of its own, in ${ms} ms.` : `Works: ${norm.orders.length.toLocaleString("en-IN")} entry orders and ${norm.exits.length.toLocaleString("en-IN")} exits on ${sb.length.toLocaleString("en-IN")} candles, in ${ms} ms.`;
+      st.textContent = norm.mode === "trades" ? `Works: ${norm.trades.length.toLocaleString("en-IN")} trades of its own, in ${ms} ms.` : `Works: ${norm.orders.length.toLocaleString("en-IN")} entry orders and ${norm.exits.length.toLocaleString("en-IN")} exits on ${sb.n.toLocaleString("en-IN")} candles, in ${ms} ms.`;
     } catch (e) { st.className = "status err"; st.textContent = e.message; }
   });
 
@@ -533,19 +571,19 @@
       btn.disabled = true; setStatus("Running…");
       await new Promise(r => setTimeout(r, 20));
       const ds = state.datasets.find(x => x.id === dsId).data, st = state.strategies.find(x => x.id === stId).data;
-      const all = await S.bars(dsId);
-      if (!all) throw new Error("The candles for this data are not on this device yet. Open Sync & backup and sync, or add the data again.");
       const f = $("#b-from").value, t = $("#b-to").value;
       const lo = f ? Date.parse(f + "T00:00:00Z") : -Infinity, hi = t ? Date.parse(t + "T23:59:59Z") : Infinity;
-      let s = 0; while (s < all.length && all[s].t < lo) s++;
-      let e = all.length - 1; while (e >= 0 && all[e].t > hi) e--;
+      const all = await S.load(dsId, lo, hi, m => setStatus(m));
+      if (!all) throw new Error("No candles in the selected dates.");
+      setStatus("Running…"); await new Promise(r => setTimeout(r, 10));
+      const s = D.lowerBound(all.t, lo), e = D.lowerBound(all.t, hi + 1) - 1;
       if (e - s < 10) throw new Error("The date range has fewer than 10 candles. Widen From and To.");
-      const base = all.slice(s, e + 1);
+      const base = D.sliceCols(all, s, e + 1);
       const tf = +$("#b-tf").value || 0;
       const sb = E.resample(base, tf);
       const t0 = performance.now();
-      const out = compile(st.code)(sb.map(b => ({ t: b.t, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume })), E.ta, currentParams(), ctxFor(dsId, tf));
-      const norm = E.normalize(out, sb.length);
+      const out = compile(st.code)(E.barsView(sb), E.ta, currentParams(), ctxFor(dsId, tf));
+      const norm = E.normalize(out, sb.n);
       const cfg = buildCfg(ds);
       const r = E.run(base, sb, norm, cfg);
       const m = E.metrics(base, r, cfg.capital);
@@ -565,8 +603,8 @@
       if (norm.mode === "trades") notes.push("the strategy manages its own trades, so trade management was not applied");
       if (norm.mode === "target") notes.push(`${dg.orders.toLocaleString("en-IN")} orders following the strategy's target position; size, stop, target, trailing and partial settings are not used`);
       const blown = m.eq.findIndex(v => v <= 0);
-      if (blown >= 0) notes.push(`equity fell to zero on ${fmtDate(base[blown].t).slice(0, 10)}: the capital is too small for these settings, so % figures after that are not meaningful`);
-      setStatus(`Done in ${ms} ms · ${base.length.toLocaleString("en-IN")} candles${sb.length !== base.length ? `, strategy on ${sb.length.toLocaleString("en-IN")}` : ""} · ${fmtDate(base[0].t)} → ${fmtDate(base[base.length - 1].t)}${notes.length ? " · " + notes.join(" · ") : ""}`, notes.length ? "warn" : "");
+      if (blown >= 0) notes.push(`equity fell to zero on ${fmtDate(base.t[blown]).slice(0, 10)}: the capital is too small for these settings, so % figures after that are not meaningful`);
+      setStatus(`Done in ${ms} ms · ${base.n.toLocaleString("en-IN")} candles${sb.n !== base.n ? `, strategy on ${sb.n.toLocaleString("en-IN")}` : ""} · ${fmtDate(base.t[0])} → ${fmtDate(base.t[base.n - 1])}${notes.length ? " · " + notes.join(" · ") : ""}`, notes.length ? "warn" : "");
       saveForm();
       if (matchMedia("(max-width:980px)").matches) $("#results").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) { setStatus(err.message || String(err), "err"); console.error(err); }
@@ -631,8 +669,8 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
     const R = state.res, eq = R.m.eq, b = R.bars, cap = R.cfg.capital;
     const mm = new Map(), ys = new Map();
     let prev = cap, lastKey = null;
-    for (let i = 0; i < b.length; i++) {
-      const d = new Date(b[i].t + shiftMs), y = d.getUTCFullYear(), k = y * 12 + d.getUTCMonth();
+    for (let i = 0; i < b.n; i++) {
+      const d = new Date(b.t[i] + shiftMs), y = d.getUTCFullYear(), k = y * 12 + d.getUTCMonth();
       if (k !== lastKey) { if (lastKey !== null) prev = eq[i - 1]; lastKey = k; if (!ys.has(y)) ys.set(y, i === 0 ? cap : eq[i - 1]); }
       mm.set(k, { r: prev > 0 ? eq[i] / prev - 1 : 0, end: eq[i] });
     }
@@ -652,11 +690,11 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
     const R = state.res, T = R.trades, b = R.bars;
     const shown = T.slice(-500).reverse();
     $("#trades").innerHTML = `<thead><tr><th>#</th><th>Side</th><th>Tag</th><th>Entry time</th><th>Entry</th><th>Qty</th><th>Stop</th><th>Exit time</th><th>Exits</th><th>P&amp;L</th><th>R</th></tr></thead><tbody>` +
-      (shown.length ? shown.map(t => `<tr><td>${T.indexOf(t) + 1}</td><td class="${t.dir > 0 ? "pos" : "neg"}">${t.dir > 0 ? "Long" : "Short"}</td><td>${esc(t.tag)}</td><td>${fmtDate(b[t.ei].t)}</td><td>${px(t.entry)}</td><td>${qtyFmt(t.qty)}</td><td>${px(t.sl)}</td><td>${fmtDate(b[t.xi].t)}</td><td class="t">${esc(exitText(t))}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td class="${cls(t.r)}">${t.r == null ? "—" : t.r.toFixed(2)}</td></tr>`).join("")
+      (shown.length ? shown.map(t => `<tr><td>${T.indexOf(t) + 1}</td><td class="${t.dir > 0 ? "pos" : "neg"}">${t.dir > 0 ? "Long" : "Short"}</td><td>${esc(t.tag)}</td><td>${fmtDate(b.t[t.ei])}</td><td>${px(t.entry)}</td><td>${qtyFmt(t.qty)}</td><td>${px(t.sl)}</td><td>${fmtDate(b.t[t.xi])}</td><td class="t">${esc(exitText(t))}</td><td class="${cls(t.pnl)}">${money(t.pnl)}</td><td class="${cls(t.r)}">${t.r == null ? "—" : t.r.toFixed(2)}</td></tr>`).join("")
         : `<tr><td colspan="11" class="t">No trades. The strategy's entry orders never filled in this date range.</td></tr>`) +
       (T.length > 500 ? `<tr><td colspan="11" class="t muted">Showing the latest 500 of ${T.length.toLocaleString("en-IN")} trades. Copy as CSV to get all of them.</td></tr>` : "") + "</tbody>";
     $("#copyTrades").addEventListener("click", () => {
-      const csv = "trade,side,tag,entry_time,entry_price,qty,stop_loss,exit_time,avg_exit,exits,fees,pnl,r\n" + T.map((t, i) => [i + 1, t.dir > 0 ? "long" : "short", JSON.stringify(t.tag || ""), fmtDate(b[t.ei].t), t.entry.toFixed(6), t.qty, t.sl == null ? "" : t.sl.toFixed(6), fmtDate(b[t.xi].t), t.exit.toFixed(6), JSON.stringify(exitText(t)), t.fees.toFixed(4), t.pnl.toFixed(4), t.r == null ? "" : t.r.toFixed(3)].join(",")).join("\n");
+      const csv = "trade,side,tag,entry_time,entry_price,qty,stop_loss,exit_time,avg_exit,exits,fees,pnl,r\n" + T.map((t, i) => [i + 1, t.dir > 0 ? "long" : "short", JSON.stringify(t.tag || ""), fmtDate(b.t[t.ei]), t.entry.toFixed(6), t.qty, t.sl == null ? "" : t.sl.toFixed(6), fmtDate(b.t[t.xi]), t.exit.toFixed(6), JSON.stringify(exitText(t)), t.fees.toFixed(4), t.pnl.toFixed(4), t.r == null ? "" : t.r.toFixed(3)].join(",")).join("\n");
       const btn = $("#copyTrades"), area = $("#copyArea");
       const fallback = () => { area.value = csv; area.hidden = false; area.focus(); area.select(); btn.textContent = "Select all and copy below"; };
       try { navigator.clipboard.writeText(csv).then(() => { btn.textContent = "Copied"; setTimeout(() => (btn.textContent = "Copy all as CSV"), 1600); }, fallback); } catch (e) { fallback(); }
@@ -683,7 +721,7 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
     g.font = "11px " + css("--f-mono"); g.textBaseline = "middle"; g.lineWidth = 1;
     for (const v of niceTicks(lo, hi, 4)) { const y = Math.round(Y(v)) + 0.5; g.strokeStyle = line; g.beginPath(); g.moveTo(padL, y); g.lineTo(padL + pw, y); g.stroke(); g.fillStyle = fg; g.fillText(yFmt(v), padL + pw + 8, y); }
     const bars = state.res.bars; g.textBaseline = "alphabetic"; const nt = Math.max(2, Math.min(7, Math.floor(pw / 110)));
-    for (let k = 0; k < nt; k++) { const i = Math.round(k / (nt - 1) * (n - 1)); const d = new Date(bars[i].t + shiftMs); g.fillStyle = fg; g.textAlign = k === 0 ? "left" : k === nt - 1 ? "right" : "center"; g.fillText(`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`, X(i), H - 6); }
+    for (let k = 0; k < nt; k++) { const i = Math.round(k / (nt - 1) * (n - 1)); const d = new Date(bars.t[i] + shiftMs); g.fillStyle = fg; g.textAlign = k === 0 ? "left" : k === nt - 1 ? "right" : "center"; g.fillText(`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`, X(i), H - 6); }
     g.textAlign = "left";
     const cols = Math.max(1, Math.floor(pw));
     for (const s of series) {
@@ -707,10 +745,10 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
   function drawAll() {
     const R = state.res; if (!R || !document.getElementById("cPrice")) return;
     const b = R.bars, M = R.m;
-    if (!closeArr || closeArr.length !== b.length || closeArr.src !== b) { closeArr = b.map(x => x.close); closeArr.src = b; }
+    closeArr = b.c;
     const markers = [];
     if (R.trades.length <= 600) for (const t of R.trades) {
-      markers.push({ i: t.ei, v: t.dir > 0 ? b[t.ei].low : b[t.ei].high, shape: t.dir > 0 ? "up" : "down", color: t.dir > 0 ? css("--gain") : css("--loss") });
+      markers.push({ i: t.ei, v: t.dir > 0 ? b.l[t.ei] : b.h[t.ei], shape: t.dir > 0 ? "up" : "down", color: t.dir > 0 ? css("--gain") : css("--loss") });
       markers.push({ i: t.xi, v: t.exits[t.exits.length - 1].price, shape: "dot", color: css("--muted") });
     }
     drawChart("cPrice", { series: [{ data: closeArr, color: css("--ink"), width: 1.2 }], markers });
@@ -722,7 +760,7 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
   function readout() {
     const R = state.res, i = state.hover, el = document.getElementById("readout"); if (!el) return;
     if (!R || i < 0) { el.textContent = "Point at a chart to read a candle."; return; }
-    const b = R.bars[i], M = R.m;
+    const b = D.row(R.bars, i), M = R.m;
     el.innerHTML = `<b>${fmtDate(b.t)}</b> · O ${px(b.open)} H ${px(b.high)} L ${px(b.low)} C <b>${px(b.close)}</b> · Equity <b>${money(M.eq[i])}</b> · DD ${pctAbs(M.dd[i])}${R.inPos[i] ? ' · <span class="pos">in a trade</span>' : ""}`;
   }
   let raf = 0;
@@ -759,7 +797,7 @@ td.t{font-family:var(--f-body);text-align:left;white-space:normal;min-width:180p
     const st = $("#bkStatus");
     try {
       st.textContent = "Preparing…";
-      const z = await S.backup();
+      const z = await S.backup(t => (st.textContent = t));
       const url = URL.createObjectURL(new Blob([z], { type: "application/zip" }));
       const a = document.createElement("a"); a.href = url; a.download = `backtest-bench-backup-${new Date().toISOString().slice(0, 10)}.zip`;
       document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);

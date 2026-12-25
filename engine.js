@@ -31,23 +31,48 @@
   /* ------------------------------------------------------------------ */
   /* Resampling: strategy timeframe built from the stored (base) data    */
   /* ------------------------------------------------------------------ */
+  /* Candles are kept as columns (typed arrays): {n, t, o, h, l, c, v}. Arrays of objects are converted. */
+  function asCols(x) {
+    if (x && x.n != null && x.t) return x;
+    const n = x.length, B = { n, t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n) };
+    for (let i = 0; i < n; i++) { const r = x[i]; B.t[i] = r.t; B.o[i] = r.open; B.h[i] = r.high; B.l[i] = r.low; B.c[i] = r.close; B.v[i] = r.volume || 0; }
+    return B;
+  }
   function baseStepMs(bars) {
-    const d = [];
-    for (let i = 1; i < Math.min(bars.length, 400); i++) d.push(bars[i].t - bars[i - 1].t);
+    const B = asCols(bars), d = [];
+    for (let i = 1; i < Math.min(B.n, 400); i++) d.push(B.t[i] - B.t[i - 1]);
     d.sort((a, b) => a - b);
     return d.length ? d[Math.floor(d.length / 2)] : 60000;
   }
-  /** Returns strategy bars; each keeps i0..i1, the base rows it was built from. */
+  /** Strategy candles from the stored candles, as columns plus i0/i1 (the stored rows each one covers). */
   function resample(bars, minutes) {
-    const ms = (minutes || 0) * 60000;
-    if (!ms || ms <= baseStepMs(bars)) return bars.map((b, i) => ({ t: b.t, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, i0: i, i1: i }));
-    const out = [];
-    for (let i = 0; i < bars.length; i++) {
-      const b = bars[i], k = Math.floor(b.t / ms) * ms, c = out[out.length - 1];
-      if (c && c.t === k) { if (b.high > c.high) c.high = b.high; if (b.low < c.low) c.low = b.low; c.close = b.close; c.volume += b.volume; c.i1 = i; }
-      else out.push({ t: k, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, i0: i, i1: i });
+    const B = asCols(bars), ms = (minutes || 0) * 60000, n = B.n;
+    if (!ms || ms <= baseStepMs(B)) {
+      const i0 = new Int32Array(n); for (let i = 0; i < n; i++) i0[i] = i;
+      return Object.assign({}, B, { i0, i1: i0 });
     }
-    return out;
+    // count groups first
+    let m = 0, last = NaN;
+    for (let i = 0; i < n; i++) { const k = Math.floor(B.t[i] / ms) * ms; if (k !== last) { m++; last = k; } }
+    const S = { n: m, t: new Float64Array(m), o: new Float64Array(m), h: new Float64Array(m), l: new Float64Array(m), c: new Float64Array(m), v: new Float64Array(m), i0: new Int32Array(m), i1: new Int32Array(m) };
+    let g = -1; last = NaN;
+    for (let i = 0; i < n; i++) {
+      const k = Math.floor(B.t[i] / ms) * ms;
+      if (k !== last) { g++; last = k; S.t[g] = k; S.o[g] = B.o[i]; S.h[g] = B.h[i]; S.l[g] = B.l[i]; S.c[g] = B.c[i]; S.v[g] = B.v[i]; S.i0[g] = i; S.i1[g] = i; }
+      else { if (B.h[i] > S.h[g]) S.h[g] = B.h[i]; if (B.l[i] < S.l[g]) S.l[g] = B.l[i]; S.c[g] = B.c[i]; S.v[g] += B.v[i]; S.i1[g] = i; }
+    }
+    return S;
+  }
+  /** What a strategy sees: an array of {t, open, high, low, close, volume}. Large sets are read through a light view. */
+  function barsView(S) {
+    const n = S.n, mk = i => ({ t: S.t[i], open: S.o[i], high: S.h[i], low: S.l[i], close: S.c[i], volume: S.v[i] });
+    if (n <= 400000) { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = mk(i); return a; }
+    const isIdx = p => typeof p === "string" && p.length < 10 && /^\d+$/.test(p);
+    return new Proxy(new Array(n), {
+      get(tg, p, r) { if (isIdx(p)) { const i = +p; return i < n ? mk(i) : undefined; } return Reflect.get(tg, p, r); },
+      has(tg, p) { if (isIdx(p)) return +p < n; return Reflect.has(tg, p); },
+      set() { return true; },
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -178,7 +203,7 @@
   /**
    * base: stored bars (finest data; every fill is checked on these)
    * sb:   strategy bars from resample(base, tf); each has i0..i1
-   * norm: normalize(strategyOutput, sb.length)
+   * norm: normalize(strategyOutput, sb.n)
    * cfg:  trade management (see defaults)
    */
   function run(base, sb, norm, cfgIn) {
@@ -186,7 +211,7 @@
     if (norm.mode === "trades") return runTradeList(base, sb, norm.trades, cfg);
     if (norm.mode === "target") return runTarget(base, sb, norm.target, cfg);
 
-    const n = base.length;
+    const B = asCols(base), n = B.n;
     const slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
     const tickDec = cfg.tick ? decimalsOf(cfg.tick) : null;
     const roundPx = x => (cfg.tick ? +(Math.round(x / cfg.tick) * cfg.tick).toFixed(tickDec) : x);
@@ -199,13 +224,14 @@
     };
 
     // orders in base-bar terms
-    const orders = norm.orders.map((o, k) => Object.assign({}, o, { k, f0: sb[o.from].i0, f1: sb[o.until].i1 }))
+    const orders = norm.orders.map((o, k) => Object.assign({}, o, { k, f0: sb.i0[o.from], f1: sb.i1[o.until] }))
       .sort((a, b) => a.f0 - b.f0 || a.k - b.k);
     const exitsAt = new Map();
-    for (const e of norm.exits) { const j = sb[e.at].i0; if (!exitsAt.has(j)) exitsAt.set(j, []); exitsAt.get(j).push(e); }
+    for (const e of norm.exits) { const j = sb.i0[e.at]; if (!exitsAt.has(j)) exitsAt.set(j, []); exitsAt.get(j).push(e); }
 
-    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(base) / 288e5 : 0;
+    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(B) / 288e5 : 0;
     let cash = cfg.capital, lastEq = cfg.capital, ptr = 0, nextId = 1;
+    const b = { t: 0, open: 0, high: 0, low: 0, close: 0 };
     let active = [], open = [];
     const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
     const diag = { skippedMaxOpen: 0, skippedDirection: 0, skippedNoStop: 0, skippedTooSmall: 0, badStop: 0, expired: 0, filled: 0 };
@@ -375,7 +401,7 @@
     }
 
     for (let j = 0; j < n; j++) {
-      const b = base[j];
+      b.t = B.t[j]; b.open = B.o[j]; b.high = B.h[j]; b.low = B.l[j]; b.close = B.c[j];
       // 1. strategy exits at this candle's open
       const ex = exitsAt.get(j);
       if (ex) for (const e of ex) for (const p of open) {
@@ -418,7 +444,7 @@
       eq[j] = cash + u;
       lastEq = eq[j];
     }
-    for (const p of open) exitPart(p, p.qty, base[n - 1].close, n - 1, "End of data");
+    for (const p of open) exitPart(p, p.qty, B.c[n - 1], n - 1, "End of data");
     eq[n - 1] = cash;
     trades.sort((a, b) => a.ei - b.ei || a.id - b.id);
     return { eq, trades, inPos, diag, cfg };
@@ -428,14 +454,14 @@
      (1 = 100% long, 0.5 = 50% long, 0 = flat, -0.25 = 25% short). A change at candle i is traded at
      the open of candle i+1, buying or selling only the difference. */
   function runTarget(base, sb, target, cfg) {
-    const n = base.length, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
-    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(base) / 288e5 : 0;
+    const B = asCols(base), n = B.n, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
+    const fundK = cfg.funding ? cfg.funding / 100 * baseStepMs(B) / 288e5 : 0;
     const qDec = cfg.qtyStep ? decimalsOf(cfg.qtyStep) : null;
     const roundQty = q => { if (!cfg.qtyStep) return q; const k = Math.abs(q) / cfg.qtyStep; const s = cfg.qtyRound === "nearest" ? Math.round(k + 1e-9) : Math.floor(k + 1e-9); return Math.sign(q) * +(s * cfg.qtyStep).toFixed(qDec); };
     const at = new Map();
-    for (let i = 0; i < sb.length; i++) {
+    for (let i = 0; i < sb.n; i++) {
       const prev = i ? target[i - 1] : 0;
-      if (target[i] !== prev && i + 1 < sb.length) at.set(sb[i + 1].i0, target[i]);
+      if (target[i] !== prev && i + 1 < sb.n) at.set(sb.i0[i + 1], target[i]);
     }
     let cash = cfg.capital, qty = 0, avg = 0, cur = null, nextId = 1, orders = 0;
     const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
@@ -460,8 +486,9 @@
       avg = (avg * Math.abs(qty) + px * q) / (Math.abs(qty) + q); qty = +(qty + s * q).toFixed(12);
       cur.maxQty = Math.max(cur.maxQty, Math.abs(qty));
     };
+    const b = { open: 0, close: 0 };
     for (let j = 0; j < n; j++) {
-      const b = base[j];
+      b.open = B.o[j]; b.close = B.c[j];
       if (at.has(j)) {
         const w = at.get(j), eqOpen = cash + qty * (b.open - avg);
         let want = roundQty(w * (cfg.compound === false ? cfg.capital : Math.max(eqOpen, 0)) / b.open);
@@ -483,7 +510,7 @@
       if (qty !== 0) inPos[j] = 1;
       eq[j] = cash + qty * (b.close - avg);
     }
-    if (qty !== 0) reduce(Math.abs(qty), base[n - 1].close, n - 1, "End of data");
+    if (qty !== 0) reduce(Math.abs(qty), B.c[n - 1], n - 1, "End of data");
     eq[n - 1] = cash;
     diag.orders = orders;
     return { eq, trades, inPos, diag, cfg };
@@ -491,18 +518,18 @@
 
   /* Strategy that simulates its own trades: only fees and slippage are added */
   function runTradeList(base, sb, list, cfg) {
-    const n = base.length, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
+    const B = asCols(base), n = B.n, slip = cfg.slip / 100, feeIn = cfg.feeIn / 100, feeOut = cfg.feeOut / 100;
     const cashD = new Float64Array(n), trades = [];
     list.forEach((t, k) => {
       const w = `Trade ${k + 1}`;
       const side = sideOf(t.side);
       if (!side) throw new Error(`${w}: side must be 1 or -1.`);
-      if (!Number.isInteger(t.entryIndex) || t.entryIndex < 0 || t.entryIndex >= sb.length) throw new Error(`${w}: entryIndex must be a bar number from 0 to ${sb.length - 1}.`);
+      if (!Number.isInteger(t.entryIndex) || t.entryIndex < 0 || t.entryIndex >= sb.n) throw new Error(`${w}: entryIndex must be a bar number from 0 to ${sb.n - 1}.`);
       if (!(+t.entryPrice > 0) || !(+t.qty > 0)) throw new Error(`${w}: entryPrice and qty are required.`);
-      const ei = sb[t.entryIndex].i0;
+      const ei = sb.i0[t.entryIndex];
       let xi, xp, reason;
-      if (t.exitIndex == null) { xi = n - 1; xp = base[n - 1].close; reason = t.reason || "End of data"; }
-      else { xi = Math.max(ei, sb[t.exitIndex].i1); xp = +t.exitPrice; reason = t.reason || "Exit"; }
+      if (t.exitIndex == null) { xi = n - 1; xp = B.c[n - 1]; reason = t.reason || "End of data"; }
+      else { xi = Math.max(ei, sb.i1[t.exitIndex]); xp = +t.exitPrice; reason = t.reason || "Exit"; }
       const ef = +t.entryPrice * (1 + side * slip), xf = xp * (1 - side * slip), q = +t.qty;
       const ec = q * ef * feeIn, xc = q * xf * feeOut, gross = side * q * (xf - ef);
       cashD[ei] -= ec; cashD[xi] += gross - xc;
@@ -515,7 +542,7 @@
       while (k < trades.length && trades[k].ei === i) act.push(trades[k++]);
       cash += cashD[i];
       let u = 0;
-      if (act.length) { inPos[i] = 1; const c = base[i].close; act = act.filter(t => { if (t.xi > i) { u += t.dir * t.qty * (c - t.entry); return true; } return false; }); }
+      if (act.length) { inPos[i] = 1; const c = B.c[i]; act = act.filter(t => { if (t.xi > i) { u += t.dir * t.qty * (c - t.entry); return true; } return false; }); }
       eq[i] = cash + u;
     }
     return { eq, trades, inPos, diag: { selfManaged: true }, cfg };
@@ -525,8 +552,8 @@
   /* Metrics                                                              */
   /* ------------------------------------------------------------------ */
   function metrics(bars, r, capital) {
-    const { eq, trades, inPos } = r, n = bars.length, cap = capital;
-    const years = Math.max((bars[n - 1].t - bars[0].t) / (365.25 * 864e5), 1 / 365);
+    const B = asCols(bars), { eq, trades, inPos } = r, n = B.n, cap = capital;
+    const years = Math.max((B.t[n - 1] - B.t[0]) / (365.25 * 864e5), 1 / 365);
     const ppy = (n - 1) / years;
     let mean = 0, m2 = 0, dn = 0, cnt = 0;
     for (let i = 1; i < n; i++) { const x = eq[i - 1] > 0 ? eq[i] / eq[i - 1] - 1 : 0; cnt++; const d = x - mean; mean += d / cnt; m2 += d * (x - mean); dn += Math.min(x, 0) ** 2; }
@@ -541,8 +568,8 @@
       if (eq[i] - peak < mddAbs) mddAbs = eq[i] - peak;
     }
     const end = eq[n - 1], net = end - cap, tot = end / cap - 1, cagr = end > 0 ? Math.pow(end / cap, 1 / years) - 1 : -1;
-    const bh = new Float64Array(n); for (let i = 0; i < n; i++) bh[i] = cap * bars[i].close / bars[0].close;
-    const bhTot = bars[n - 1].close / bars[0].close - 1;
+    const bh = new Float64Array(n); for (let i = 0; i < n; i++) bh[i] = cap * B.c[i] / B.c[0];
+    const bhTot = B.c[n - 1] / B.c[0] - 1;
     let bpk = -Infinity, bmdd = 0; for (const v of bh) { bpk = Math.max(bpk, v); bmdd = Math.min(bmdd, v / bpk - 1); }
     let gw = 0, gl = 0, nw = 0, rw = 0, rl = 0, mcl = 0, c = 0, fees = 0, best = -Infinity, worst = Infinity, sumBars = 0, rs = 0, rn = 0;
     for (const t of trades) {
@@ -563,5 +590,5 @@
     };
   }
 
-  return { ta, resample, baseStepMs, parseParams, normalize, run, metrics, sideOf };
+  return { ta, resample, barsView, asCols, baseStepMs, parseParams, normalize, run, metrics, sideOf };
 });
