@@ -186,6 +186,7 @@
     c.partials = (c.partials || []).filter(p => fin(p.at) !== undefined && fin(p.pct) > 0);
     c.maxBars = fin(c.maxBars);
     c.maxOpen = fin(c.maxOpen);
+    c.maxPerSide = fin(c.maxPerSide);
     c.direction = c.direction || "both";
     c.qtyStep = fin(c.qtyStep);
     c.minQty = fin(c.minQty);
@@ -234,7 +235,7 @@
     const b = { t: 0, open: 0, high: 0, low: 0, close: 0 };
     let active = [], open = [];
     const trades = [], eq = new Float64Array(n), inPos = new Uint8Array(n);
-    const diag = { skippedMaxOpen: 0, skippedDirection: 0, skippedNoStop: 0, skippedTooSmall: 0, badStop: 0, expired: 0, filled: 0 };
+    const diag = { skippedMaxOpen: 0, skippedMaxSide: 0, skippedDirection: 0, skippedNoStop: 0, skippedTooSmall: 0, badStop: 0, expired: 0, filled: 0 };
 
     const toPts = (v, unit, p, refPx) => {
       v = fin(v); if (v === undefined) return null;
@@ -336,6 +337,7 @@
     function openPos(o, px, j) {
       if ((cfg.direction === "long" && o.side < 0) || (cfg.direction === "short" && o.side > 0)) { diag.skippedDirection++; return null; }
       if (cfg.maxOpen && open.length >= cfg.maxOpen) { diag.skippedMaxOpen++; return null; }
+      if (cfg.maxPerSide && open.filter(p => !p.closed && p.side === o.side).length >= cfg.maxPerSide) { diag.skippedMaxSide++; return null; }
       const s = o.side;
       let sl = null;
       const sm = cfg.sl.mode, sv = fin(cfg.sl.value);

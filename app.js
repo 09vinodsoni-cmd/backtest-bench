@@ -401,7 +401,7 @@
   /* ------------------------------------------------------------------ */
   /* BACKTEST FORM                                                        */
   /* ------------------------------------------------------------------ */
-  const MFIELDS = ["b-ds", "b-from", "b-to", "b-tf", "b-st", "m-capital", "m-cur", "m-feeIn", "m-feeOut", "m-gst", "m-slip", "m-funding", "m-sizeMode", "m-sizeVal", "m-slMode", "m-slVal", "m-tpMode", "m-tpVal", "m-dir", "m-maxOpen", "m-maxBars", "m-qtyRound", "m-qtyStep", "m-minQty", "m-tick"];
+  const MFIELDS = ["b-ds", "b-from", "b-to", "b-tf", "b-st", "m-capital", "m-cur", "m-feeIn", "m-feeOut", "m-gst", "m-slip", "m-funding", "m-sizeMode", "m-sizeVal", "m-slMode", "m-slVal", "m-tpMode", "m-tpVal", "m-dir", "m-maxOpen", "m-maxSide", "m-maxBars", "m-qtyRound", "m-qtyStep", "m-minQty", "m-tick"];
   const PRESET_FIELDS = MFIELDS.filter(f => f.startsWith("m-"));
   let trailRules = [], partRules = [], paramVals = {};
 
@@ -509,7 +509,7 @@
     const tp = v("m-tpMode"); $("#sum-tp").textContent = tp === "strategy" ? "strategy" : tp === "none" ? "none" : v("m-tpVal") ? v("m-tpVal") + (tp === "pct" ? "%" : tp === "R" ? "R" : " pts") : "not set";
     $("#sum-trail").textContent = trailRules.length ? trailRules.length + " rule" + (trailRules.length > 1 ? "s" : "") : "off";
     $("#sum-part").textContent = partRules.length ? partRules.map(p => `${p.pct}% at ${p.at}${p.unit === "pct" ? "%" : p.unit === "R" ? "R" : "pts"}`).join(", ") : "off";
-    const r = []; if (v("m-dir") !== "both") r.push(v("m-dir") + " only"); if (v("m-maxOpen")) r.push("max " + v("m-maxOpen") + " open"); if (v("m-maxBars")) r.push(v("m-maxBars") + " candles");
+    const r = []; if (v("m-dir") !== "both") r.push(v("m-dir") + " only"); if (v("m-maxOpen")) r.push("max " + v("m-maxOpen") + " open"); if (v("m-maxSide")) r.push("max " + v("m-maxSide") + " per side"); if (v("m-maxBars")) r.push(v("m-maxBars") + " candles");
     $("#sum-rules").textContent = r.join(" · ") || "defaults";
   }
 
@@ -556,7 +556,7 @@
       sl: { mode: $("#m-slMode").value, value: num("m-slVal") },
       tp: { mode: $("#m-tpMode").value, value: num("m-tpVal") },
       trail: trailRules.map(r => Object.assign({}, r)), partials: partRules.map(r => Object.assign({}, r)),
-      direction: $("#m-dir").value, maxOpen: num("m-maxOpen"), maxBars: num("m-maxBars"),
+      direction: $("#m-dir").value, maxOpen: num("m-maxOpen"), maxPerSide: num("m-maxSide"), maxBars: num("m-maxBars"),
       qtyRound: $("#m-qtyRound").value,
       qtyStep: num("m-qtyStep") ?? d.qtyStep ?? undefined, minQty: num("m-minQty") ?? d.minQty ?? undefined, tick: num("m-tick") ?? d.tick ?? undefined,
     };
@@ -598,6 +598,7 @@
       if (dg.skippedNoStop) notes.push(`${dg.skippedNoStop} entries skipped: risk-based size needs a stop loss`);
       if (dg.skippedTooSmall) notes.push(`${dg.skippedTooSmall} skipped: quantity rounded to 0 or below the minimum`);
       if (dg.skippedMaxOpen) notes.push(`${dg.skippedMaxOpen} skipped: max open positions reached`);
+      if (dg.skippedMaxSide) notes.push(`${dg.skippedMaxSide} skipped: max open per side reached`);
       if (dg.skippedDirection) notes.push(`${dg.skippedDirection} skipped by the long/short filter`);
       if (dg.badStop) notes.push(`${dg.badStop} had the stop on the wrong side of the entry`);
       if (norm.mode === "trades") notes.push("the strategy manages its own trades, so trade management was not applied");
